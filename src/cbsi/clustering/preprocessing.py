@@ -23,7 +23,12 @@ class ClusteringDataset:
 
 
 def prepare_clustering_features(customer_features: pd.DataFrame) -> ClusteringDataset:
-    """Apply log1p and standard scaling to ordered numeric customer features."""
+    """Apply log1p and standard scaling to ordered numeric customer features.
+
+    Clustering keeps its strictly positive domain, so a customer with a zero-day recency
+    (valid for profiling) is rejected here; callers that cluster same-day snapshots must
+    use a cutoff at least one calendar day after the latest purchase.
+    """
     missing = [column for column in CUSTOMER_FEATURE_COLUMNS if column not in customer_features]
     if missing:
         raise ValueError(f"Customer features are missing required column(s): {missing}")

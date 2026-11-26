@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from cbsi.app.pipeline import AnalysisBundle, AnalysisConfig, analyze_transactions
+from cbsi.clustering.stability import StabilityConfig
 from cbsi.data.schema import TRANSACTION_COLUMNS
 
 
@@ -51,6 +52,7 @@ def app_config() -> AnalysisConfig:
         dbscan_eps_values=(0.5,),
         dbscan_min_samples_values=(3,),
         silhouette_sample_size=None,
+        stability=StabilityConfig(n_repetitions=5, sample_fraction=0.8, random_state=42),
     )
 
 

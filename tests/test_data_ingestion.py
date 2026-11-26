@@ -7,6 +7,7 @@ import pytest
 
 from cbsi.data.ingestion import EXPECTED_SHEETS, SOURCE_TO_CANONICAL, load_transactions
 from cbsi.data.schema import TRANSACTION_COLUMNS
+from cbsi.preprocessing.transactions import split_transactions
 
 SOURCE_COLUMNS = list(SOURCE_TO_CANONICAL)
 
@@ -93,6 +94,35 @@ def test_load_transactions_rejects_missing_column(tmp_path: Path) -> None:
     path = _write_both_sheets(tmp_path, _frame(FIRST_SHEET_ROWS), incomplete)
 
     with pytest.raises(ValueError, match="missing expected column"):
+        load_transactions(path)
+
+
+def test_load_transactions_preserves_rows_with_malformed_dates(tmp_path: Path) -> None:
+    malformed = pd.DataFrame(
+        [[489436, "85049", "BROKEN DATE", 1, "not-a-date", 2.50, 13087, "United Kingdom"]],
+        columns=SOURCE_COLUMNS,
+    )
+    first = pd.concat([_frame(FIRST_SHEET_ROWS), malformed], ignore_index=True)
+    path = _write_both_sheets(tmp_path, first, _frame(SECOND_SHEET_ROWS))
+
+    transactions = load_transactions(path)
+
+    assert len(transactions) == 6
+    assert int(transactions["invoice_date"].isna().sum()) == 1
+    assert transactions.loc[transactions["invoice_date"].isna(), "invoice_no"].tolist() == [489436]
+
+    split = split_transactions(transactions)
+    assert split.report.input_rows == 6
+    assert split.report.invalid_date_rows == 1
+    assert split.report.eligible_purchase_rows == 5
+
+
+def test_load_transactions_rejects_header_only_sheet(tmp_path: Path) -> None:
+    header_only = _frame([])
+    path = _write_both_sheets(tmp_path, _frame(FIRST_SHEET_ROWS), header_only)
+
+    message = f"{EXPECTED_SHEETS[1]!r} contains headers but no data rows"
+    with pytest.raises(ValueError, match=message):
         load_transactions(path)
 
 

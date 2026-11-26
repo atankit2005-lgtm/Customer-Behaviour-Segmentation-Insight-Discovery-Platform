@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
-import cbsi.churn.analysis as churn_analysis
 from cbsi.churn import (
+    ABOVE_THRESHOLD_CATEGORY,
+    BELOW_THRESHOLD_CATEGORY,
     CHURN_DATA_COLUMNS,
     CHURN_FEATURE_COLUMNS,
     CHURN_MODEL_NAMES,
@@ -15,15 +18,19 @@ from cbsi.churn import (
     SEGMENT_CHURN_COLUMNS,
     ChurnDataset,
     ChurnModelResult,
+    InsufficientClassDiversityError,
     build_churn_dataset,
     build_churn_feature_importance,
     build_segment_churn_summary,
     build_temporal_churn_split,
-    evaluate_churn_model,
     evaluate_churn_models,
+    evaluate_churn_scores,
     fit_churn_model,
+    fit_sigmoid_calibrator,
     predict_churn_risk,
+    predict_decision_probabilities,
     select_best_churn_model,
+    select_churn_threshold,
 )
 from cbsi.data.schema import TRANSACTION_COLUMNS
 
@@ -138,6 +145,31 @@ def test_churn_target_uses_future_purchase_activity() -> None:
     assert "C" not in target.index
 
 
+def test_future_return_does_not_erode_gross_purchase_target() -> None:
+    from cbsi.preprocessing.transactions import split_transactions
+
+    transactions = pd.DataFrame(
+        [
+            _transaction("P-1", "P", "2021-01-10", quantity=2),
+            _transaction("R-1", "R", "2021-01-12"),
+            _transaction("P-2", "P", "2021-04-15"),
+            _transaction("C-P2", "P", "2021-04-20", quantity=-1),
+            _transaction("C-R2", "R", "2021-04-18", quantity=-1),
+            _transaction("P-3", "P", "2021-06-29"),
+        ],
+        columns=TRANSACTION_COLUMNS,
+    )
+
+    prepared = split_transactions(transactions)
+    dataset = build_churn_dataset(prepared.purchases, "2021-03-31")
+    targets = dataset.data.set_index("customer_id")["churned"]
+
+    # P repurchased in the window; a later matching return does not flip it to churn.
+    assert targets.to_dict() == {"P": 0, "R": 1}
+    # Returns are removed before the snapshot, so R's only future records are not activity.
+    assert set(prepared.returns["customer_id"]) == {"P", "R"}
+
+
 def test_temporal_boundaries_are_left_open_and_right_closed() -> None:
     dataset = build_churn_dataset(_boundary_transactions(), "2021-03-31")
 
@@ -199,7 +231,7 @@ def test_missing_columns_and_non_finite_values_are_rejected() -> None:
         build_churn_dataset(non_finite, "2021-03-31")
 
 
-def test_single_class_churn_target_is_rejected() -> None:
+def test_single_class_snapshot_builds_but_fitting_requires_both_classes() -> None:
     transactions = pd.concat(
         [
             _boundary_transactions(),
@@ -211,8 +243,18 @@ def test_single_class_churn_target_is_rejected() -> None:
         ignore_index=True,
     )
 
-    with pytest.raises(ValueError, match="target must contain both binary classes"):
-        build_churn_dataset(transactions, "2021-03-31")
+    dataset = build_churn_dataset(transactions, "2021-03-31")
+    assert set(dataset.data["churned"]) == {0}
+    with pytest.raises(
+        InsufficientClassDiversityError, match="training requires both target classes"
+    ):
+        fit_churn_model("logistic_regression", dataset)
+    with pytest.raises(
+        InsufficientClassDiversityError, match="evaluation requires both target classes"
+    ):
+        evaluate_churn_scores(
+            dataset, np.full(dataset.customer_count, 0.5), threshold=0.5
+        )
 
 
 def test_all_benchmark_models_train_on_temporal_data(
@@ -268,17 +310,25 @@ def test_model_selection_is_deterministic(
     assert forward.comparison.iloc[0]["selection_rank"] == 1
 
 
-def test_final_model_refit_and_test_evaluation_are_finite(
+def test_selected_threshold_drives_final_test_evaluation(
     temporal_model_data: tuple[ChurnDataset, ChurnDataset, ChurnDataset],
     benchmark_results: tuple[ChurnModelResult, ...],
 ) -> None:
-    train, validation, test = temporal_model_data
+    _, validation, test = temporal_model_data
     selection = select_best_churn_model(benchmark_results)
-    model = fit_churn_model(selection.selected.model_name, (train, validation))
+    base_model = selection.selected.model
+    calibrator = fit_sigmoid_calibrator(base_model, validation)
+    validation_scores = predict_decision_probabilities(
+        base_model, calibrator, validation
+    )
+    threshold = select_churn_threshold(
+        validation_scores, validation.data["churned"].to_numpy()
+    )
+    test_scores = predict_decision_probabilities(base_model, calibrator, test)
 
-    metrics = evaluate_churn_model(model, test)
+    metrics = evaluate_churn_scores(test, test_scores, threshold=threshold)
 
-    assert model.threshold == pytest.approx(0.5)
+    assert 0 < threshold < 1
     assert np.isfinite((metrics.pr_auc, metrics.roc_auc, metrics.f1)).all()
 
 
@@ -297,29 +347,34 @@ def test_customer_predictions_are_unique_binary_and_probabilistic(
     assert len(predictions) == test.customer_count
 
 
-def test_risk_band_boundaries_are_deterministic(
+def test_decision_category_boundaries_are_deterministic(
     temporal_model_data: tuple[ChurnDataset, ChurnDataset, ChurnDataset],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    train, _, _ = temporal_model_data
-    dataset = ChurnDataset(
-        data=train.data.iloc[:3].copy(deep=True),
-        observation_end=train.observation_end,
-        prediction_end=train.prediction_end,
-        observation_transaction_count=3,
-        prediction_transaction_count=3,
-    )
-    model = fit_churn_model("logistic_regression", train)
-    monkeypatch.setattr(
-        churn_analysis,
-        "predict_churn_probabilities",
-        lambda fitted, evaluated: np.array([0.39, 0.40, 0.70]),
+    train, _, test = temporal_model_data
+    dataset = replace(test, data=test.data.iloc[:3].copy(deep=True))
+    model = replace(fit_churn_model("logistic_regression", train), threshold=0.5)
+
+    predictions = predict_churn_risk(
+        model, dataset, probabilities=np.array([0.49, 0.50, 0.51])
     )
 
-    predictions = predict_churn_risk(model, dataset)
+    assert predictions["decision_category"].tolist() == [
+        BELOW_THRESHOLD_CATEGORY,
+        ABOVE_THRESHOLD_CATEGORY,
+        ABOVE_THRESHOLD_CATEGORY,
+    ]
+    assert predictions["churn_prediction"].tolist() == [0, 1, 1]
 
-    assert predictions["risk_band"].tolist() == ["Low", "Medium", "High"]
-    assert predictions["churn_prediction"].tolist() == [0, 0, 1]
+
+def test_churn_risk_rejects_invalid_model_threshold(
+    temporal_model_data: tuple[ChurnDataset, ChurnDataset, ChurnDataset],
+) -> None:
+    train, _, test = temporal_model_data
+    dataset = replace(test, data=test.data.iloc[:3].copy(deep=True))
+    model = replace(fit_churn_model("logistic_regression", train), threshold=float("nan"))
+
+    with pytest.raises(ValueError, match="threshold must be finite and strictly between"):
+        predict_churn_risk(model, dataset, probabilities=np.array([0.2, 0.5, 0.8]))
 
 
 def test_feature_importance_is_complete_and_ranked(
@@ -371,7 +426,7 @@ def test_segment_churn_summary_preserves_exact_customer_coverage(
     assert result["churn_rate"].between(0, 1).all()
 
 
-def test_segment_summary_uses_labels_not_cluster_numbers(
+def test_segment_summary_is_keyed_by_cluster_identity_not_label_order(
     temporal_model_data: tuple[ChurnDataset, ChurnDataset, ChurnDataset],
 ) -> None:
     train, validation, test = temporal_model_data
@@ -384,8 +439,24 @@ def test_segment_summary_uses_labels_not_cluster_numbers(
     summary["cluster"] = summary["cluster"].replace({10: 20, 20: 10})
     swapped = build_segment_churn_summary(predictions, assignments, summary)
 
-    assert_frame_equal(original, swapped)
-    assert "cluster" not in swapped.columns
+    assert original["cluster"].tolist() == [10, 20]
+    assert swapped["cluster"].tolist() == [10, 20]
+    assert swapped.loc[swapped["cluster"].eq(10), "segment_label"].item() == (
+        "Higher-Activity Customers"
+    )
+    assert swapped.loc[swapped["cluster"].eq(20), "segment_label"].item() == (
+        "Lower-Activity Customers"
+    )
+    columns = [
+        "segment_label",
+        "customer_count",
+        "average_churn_probability",
+        "churn_rate",
+    ]
+    assert_frame_equal(
+        original.loc[:, columns].sort_values("segment_label").reset_index(drop=True),
+        swapped.loc[:, columns].sort_values("segment_label").reset_index(drop=True),
+    )
 
 
 def test_segment_join_rejects_incomplete_customer_coverage(

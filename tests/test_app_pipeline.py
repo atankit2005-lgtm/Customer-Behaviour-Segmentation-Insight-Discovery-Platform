@@ -17,16 +17,25 @@ from cbsi.app.pipeline import (
     run_analysis,
 )
 from cbsi.churn import (
+    ABOVE_THRESHOLD_CATEGORY,
     CHURN_FEATURE_COLUMNS,
     CHURN_MODEL_NAMES,
+    DECISION_CATEGORIES,
+    DECISION_DISTRIBUTION_COLUMNS,
     FEATURE_IMPORTANCE_COLUMNS,
+    OVERLAP_COLUMNS,
     PREDICTION_COLUMNS,
     SEGMENT_CHURN_COLUMNS,
     build_temporal_churn_split,
 )
 from cbsi.data.ingestion import SOURCE_TO_CANONICAL
 from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS
-from cbsi.profiling import INSIGHT_COLUMNS, PROFILED_CUSTOMER_COLUMNS, SUMMARY_COLUMNS
+from cbsi.profiling import (
+    INSIGHT_COLUMNS,
+    NOISE_CLUSTER,
+    PROFILED_CUSTOMER_COLUMNS,
+    SUMMARY_COLUMNS,
+)
 
 
 def test_pipeline_preserves_backend_schemas(analysis_bundle: AnalysisBundle) -> None:
@@ -41,6 +50,8 @@ def test_pipeline_preserves_backend_schemas(analysis_bundle: AnalysisBundle) -> 
     assert bundle.predictions.columns.tolist() == list(PREDICTION_COLUMNS)
     assert bundle.feature_importance.columns.tolist() == list(FEATURE_IMPORTANCE_COLUMNS)
     assert bundle.segment_churn.columns.tolist() == list(SEGMENT_CHURN_COLUMNS)
+    assert bundle.decision_distribution.columns.tolist() == list(DECISION_DISTRIBUTION_COLUMNS)
+    assert bundle.customer_overlap.columns.tolist() == list(OVERLAP_COLUMNS)
 
 
 def test_cohorts_and_exact_historical_join(analysis_bundle: AnalysisBundle) -> None:
@@ -52,9 +63,11 @@ def test_cohorts_and_exact_historical_join(analysis_bundle: AnalysisBundle) -> N
     assert not bundle.scored_customers.isna().any().any()
     assert set(bundle.scored_customers["customer_id"]) == set(bundle.predictions["customer_id"])
     assert bundle.segment_churn["customer_count"].sum() == 40
-    assert bundle.risk_distribution["count"].sum() == 40
-    assert bundle.risk_distribution["share"].sum() == pytest.approx(1)
-    assert bundle.risk_distribution["risk_band"].tolist() == ["High", "Medium", "Low"]
+    assert bundle.decision_distribution["count"].sum() == 40
+    assert bundle.decision_distribution["share"].sum() == pytest.approx(1)
+    assert bundle.decision_distribution["decision_category"].tolist() == list(
+        DECISION_CATEGORIES
+    )
 
 
 def test_historical_features_equal_cutoff_aligned_churn_features(
@@ -104,6 +117,8 @@ def test_test_target_changes_do_not_tune_models_or_historical_segments(
         changed.predictions.drop(columns="actual_churn"),
         analysis_bundle.predictions.drop(columns="actual_churn"),
     )
+    assert changed.churn_decision.threshold == analysis_bundle.churn_decision.threshold
+    assert changed.churn_decision.calibrated == analysis_bundle.churn_decision.calibrated
     assert changed.test_metrics.confusion_matrix != analysis_bundle.test_metrics.confusion_matrix
 
 
@@ -120,17 +135,24 @@ def test_pipeline_count_value_and_quantity_reconciliation(
     app_transactions: pd.DataFrame, analysis_bundle: AnalysisBundle
 ) -> None:
     metadata = analysis_bundle.metadata
-    summary = analysis_bundle.current.profiles.summary
+    profiles = analysis_bundle.current.profiles
+    summary = profiles.summary
+    noise = profiles.customers.loc[profiles.customers["cluster"].eq(NOISE_CLUSTER)]
+    assert noise.shape[0] == profiles.noise_count
     assert metadata.raw_transaction_count == len(app_transactions)
     assert metadata.eligible_transaction_count == len(app_transactions)
     assert metadata.excluded_transaction_count == 0
-    assert summary["customer_count"].sum() == metadata.customer_count
+    assert summary["customer_count"].sum() + profiles.noise_count == metadata.customer_count
     assert summary["customer_share"].sum() == pytest.approx(1)
-    assert summary["monetary_total"].sum() == pytest.approx(metadata.monetary_total)
+    assert summary["monetary_total"].sum() + noise["monetary"].sum() == pytest.approx(
+        metadata.monetary_total
+    )
     assert metadata.monetary_total == pytest.approx(
         (app_transactions["quantity"] * app_transactions["unit_price"]).sum()
     )
-    assert summary["total_quantity_total"].sum() == pytest.approx(metadata.total_quantity)
+    assert summary["total_quantity_total"].sum() + noise["total_quantity"].sum() == pytest.approx(
+        metadata.total_quantity
+    )
     assert metadata.total_quantity == pytest.approx(app_transactions["quantity"].sum())
     assert metadata.average_order_value == pytest.approx(
         metadata.monetary_total / metadata.invoice_count
@@ -157,6 +179,21 @@ def test_pipeline_is_deterministic_and_does_not_mutate_input(
         assert_frame_equal(first, second)
 
 
+def test_pipeline_calibrates_on_validation_without_refitting_the_training_estimator(
+    analysis_bundle: AnalysisBundle,
+) -> None:
+    bundle = analysis_bundle
+    base_model = bundle.churn_selection.selected.model
+    calibrator = bundle.churn_decision.calibrator
+
+    assert calibrator.available
+    assert calibrator.sample_count == bundle.churn_split.validation.customer_count
+    assert calibrator.estimator is not None
+    frozen = calibrator.estimator.calibrated_classifiers_[0].estimator
+    assert frozen.estimator is base_model.estimator
+    assert bundle.churn_decision.test_diagnostics.calibrated
+
+
 def test_temporal_summary_and_final_metrics_are_finite(analysis_bundle: AnalysisBundle) -> None:
     bundle = analysis_bundle
     assert bundle.temporal_summary["snapshot"].tolist() == ["Train", "Validation", "Test"]
@@ -167,7 +204,26 @@ def test_temporal_summary_and_final_metrics_are_finite(analysis_bundle: Analysis
     assert np.isfinite((metrics.pr_auc, metrics.roc_auc, metrics.f1)).all()
     assert sum(sum(row) for row in metrics.confusion_matrix) == len(bundle.predictions)
     assert bundle.predictions["churn_probability"].between(0, 1).all()
-    assert bundle.churn_selection.selected.model.threshold == 0.5
+    decision = bundle.churn_decision
+    assert 0 < decision.threshold < 1
+    assert decision.test_metrics == metrics
+    assert bundle.predictions["decision_category"].isin(DECISION_CATEGORIES).all()
+    assert np.array_equal(
+        bundle.predictions["churn_prediction"].eq(1).to_numpy(),
+        bundle.predictions["decision_category"].eq(ABOVE_THRESHOLD_CATEGORY).to_numpy(),
+    )
+    assert np.array_equal(
+        bundle.predictions["churn_probability"].ge(decision.threshold).to_numpy(),
+        bundle.predictions["churn_prediction"].eq(1).to_numpy(),
+    )
+    for diagnostics in (
+        decision.validation_diagnostics,
+        decision.test_diagnostics,
+    ):
+        assert np.isfinite(
+            (diagnostics.brier_score, diagnostics.prevalence_baseline_brier)
+        ).all()
+        assert diagnostics.reliability["customer_count"].sum() == diagnostics.sample_count
 
 
 def test_workbook_entry_point_and_cleaning_funnel(
@@ -200,7 +256,7 @@ def test_invalid_or_insufficient_inputs_raise_backend_errors(
     with pytest.raises(ValueError, match="Observation end must not precede"):
         analyze_transactions(app_transactions.iloc[:2], config=app_config)
     active_only = app_transactions.loc[app_transactions["customer_id"].eq("U-000")]
-    with pytest.raises(ValueError, match="both binary classes"):
+    with pytest.raises(ValueError, match="at least two customers"):
         analyze_transactions(active_only, config=app_config)
     with pytest.raises(ValueError, match="smaller than the sample count"):
         analyze_transactions(app_transactions, config=replace(app_config, k_values=(100,)))
@@ -224,12 +280,12 @@ def test_filters_are_combined_inclusive_literal_and_nonmutating(
         customers,
         segment_labels=(customer["segment_label"],),
         countries=(customer["country"],),
-        risk_bands=(customer["risk_band"],),
+        decision_categories=(customer["decision_category"],),
         probability_range=(probability, probability),
         customer_id=customer["customer_id"],
     )
     assert filtered["customer_id"].tolist() == [customer["customer_id"]]
-    assert filter_scored_customers(customers, risk_bands=()).empty
+    assert filter_scored_customers(customers, decision_categories=()).empty
     assert filter_scored_customers(customers, customer_id=".*").empty
     assert len(filter_scored_customers(customers)) == len(customers)
     filtered.loc[:, "monetary"] = 0

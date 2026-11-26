@@ -8,6 +8,7 @@ import pandas as pd
 
 from cbsi.data.schema import TRANSACTION_COLUMNS
 from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS, build_customer_features
+from cbsi.preprocessing.transactions import require_timezone_naive_dates
 
 PREDICTION_WINDOW_DAYS: Final[int] = 90
 CHURN_TARGET_COLUMN: Final[str] = "churned"
@@ -21,6 +22,24 @@ TARGET_DEFINITION: Final[str] = (
     "1 = no qualifying purchase in (observation_end, prediction_end]; "
     "0 = at least one qualifying purchase in that window"
 )
+TARGET_CAVEAT: Final[str] = (
+    "A qualifying future purchase counts as activity even if it is later returned or "
+    "cancelled; return records are not reliably matched to their original purchases, so the "
+    "target is not a net-retained-revenue measure."
+)
+OVERLAP_COLUMNS: Final[tuple[str, ...]] = (
+    "left_snapshot",
+    "right_snapshot",
+    "left_customers",
+    "right_customers",
+    "overlap_customers",
+    "overlap_share_of_left",
+    "overlap_share_of_right",
+)
+
+
+class InsufficientClassDiversityError(ValueError):
+    """Raised when a churn snapshot lacks the two target classes a task requires."""
 
 
 @dataclass(frozen=True)
@@ -83,6 +102,38 @@ def build_temporal_churn_split(
     return split
 
 
+def build_customer_overlap_summary(split: TemporalChurnSplit) -> pd.DataFrame:
+    """Report pairwise customer overlap between the three chronological snapshots.
+
+    Snapshots are built independently, so the same customer can appear in more than one
+    cohort. Overlap is reported, never deduplicated or reweighted: repeated observations are
+    not independent, and overlap is a property of the customer base rather than leakage
+    because each snapshot's labels and features still respect their own cutoffs.
+    """
+    pairs = (
+        ("Train", "Validation", split.train, split.validation),
+        ("Train", "Test", split.train, split.test),
+        ("Validation", "Test", split.validation, split.test),
+    )
+    records = []
+    for left_name, right_name, left, right in pairs:
+        left_ids = set(left.data["customer_id"])
+        right_ids = set(right.data["customer_id"])
+        overlap = len(left_ids & right_ids)
+        records.append(
+            {
+                "left_snapshot": left_name,
+                "right_snapshot": right_name,
+                "left_customers": len(left_ids),
+                "right_customers": len(right_ids),
+                "overlap_customers": overlap,
+                "overlap_share_of_left": overlap / len(left_ids),
+                "overlap_share_of_right": overlap / len(right_ids),
+            }
+        )
+    return pd.DataFrame(records, columns=OVERLAP_COLUMNS)
+
+
 def _build_churn_dataset(
     transactions: pd.DataFrame,
     observation_end: pd.Timestamp,
@@ -107,11 +158,9 @@ def _build_churn_dataset(
     if future.empty:
         raise ValueError("Prediction window must contain eligible transactions")
 
-    customer_features = build_customer_features(observation)
-    latest_purchases = observation.groupby("customer_id", sort=True)["invoice_date"].max()
-    reference_date = observation_end + pd.Timedelta(days=1)
-    recency = (reference_date - latest_purchases).dt.days
-    customer_features["recency_days"] = customer_features["customer_id"].map(recency)
+    customer_features = build_customer_features(
+        observation, as_of=observation_end + pd.Timedelta(days=1)
+    )
 
     future_customer_ids = set(future["customer_id"])
     customer_features[CHURN_TARGET_COLUMN] = (
@@ -140,6 +189,7 @@ def _validated_transactions(transactions: pd.DataFrame) -> pd.DataFrame:
     working["invoice_date"] = pd.to_datetime(working["invoice_date"], errors="coerce")
     working["quantity"] = pd.to_numeric(working["quantity"], errors="coerce")
     working["unit_price"] = pd.to_numeric(working["unit_price"], errors="coerce")
+    require_timezone_naive_dates(working["invoice_date"], "Invoice dates")
     if working["invoice_date"].isna().any():
         raise ValueError("Stage 3 transactions must contain valid invoice dates")
     if working["customer_id"].isna().any():
@@ -182,8 +232,8 @@ def _validate_churn_data(data: pd.DataFrame) -> None:
     if not np.isfinite(numeric).all():
         raise ValueError("Churn features must be finite")
     targets = set(data[CHURN_TARGET_COLUMN].unique())
-    if targets != {0, 1}:
-        raise ValueError("Churn target must contain both binary classes")
+    if not targets.issubset({0, 1}):
+        raise ValueError("Churn target values must be binary (0 or 1)")
 
 
 def _validate_temporal_split(split: TemporalChurnSplit) -> None:

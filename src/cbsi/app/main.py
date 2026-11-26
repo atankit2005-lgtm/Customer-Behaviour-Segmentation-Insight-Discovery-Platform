@@ -15,6 +15,7 @@ PAGES = (
     "Business Insights",
     "Churn Analysis",
     "Customer Explorer",
+    "Exploratory Data Analysis",
 )
 EXPECTED_ERRORS = (OSError, ValueError, ImportError, BadZipFile, ParseError, EOFError)
 
@@ -65,7 +66,7 @@ def _readiness() -> None:
         st.subheader("Get your workspace ready")
         st.write("1. Enter an existing Online Retail II **.xlsx** workbook path.")
         st.write("2. Include both sheets: **Year 2009-2010** and **Year 2010-2011**.")
-        st.write("3. Run analysis, then explore the five pages using the sidebar.")
+        st.write("3. Run analysis, then explore the six pages using the sidebar.")
         st.caption(
             "The first run compares three segmentation algorithms and three churn models. "
             "Enough transaction history and both active/inactive target classes are required. "
@@ -75,7 +76,7 @@ def _readiness() -> None:
 
 
 def _render_page(page: str, bundle: AnalysisBundle) -> None:
-    from cbsi.app.views import churn, explorer, insights, overview, segmentation
+    from cbsi.app.views import churn, eda, explorer, insights, overview, segmentation
 
     renderers = {
         "Executive Overview": overview.render,
@@ -83,6 +84,7 @@ def _render_page(page: str, bundle: AnalysisBundle) -> None:
         "Business Insights": insights.render,
         "Churn Analysis": churn.render,
         "Customer Explorer": explorer.render,
+        "Exploratory Data Analysis": eda.render,
     }
     renderers[page](bundle)
 

@@ -5,6 +5,8 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
+from cbsi.clustering.models import fit_cluster_assignments
+from cbsi.clustering.preprocessing import prepare_clustering_features
 from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS
 from cbsi.profiling import (
     PROFILED_CUSTOMER_COLUMNS,
@@ -29,6 +31,9 @@ def _customer_features() -> pd.DataFrame:
                 "avg_items_per_invoice": 10.0,
                 "unique_products": 20,
                 "purchase_span_days": 100,
+                "tenure_days": 200,
+                "return_rate": 0.1,
+                "lifecycle_stage": "Active",
                 "country": "United Kingdom",
             },
             {
@@ -42,6 +47,9 @@ def _customer_features() -> pd.DataFrame:
                 "avg_items_per_invoice": 10.0,
                 "unique_products": 15,
                 "purchase_span_days": 80,
+                "tenure_days": 150,
+                "return_rate": 0.0,
+                "lifecycle_stage": "Active",
                 "country": "France",
             },
             {
@@ -55,6 +63,9 @@ def _customer_features() -> pd.DataFrame:
                 "avg_items_per_invoice": 5.0,
                 "unique_products": 5,
                 "purchase_span_days": 10,
+                "tenure_days": 100,
+                "return_rate": 0.2,
+                "lifecycle_stage": "Lapsing",
                 "country": "Germany",
             },
             {
@@ -68,6 +79,9 @@ def _customer_features() -> pd.DataFrame:
                 "avg_items_per_invoice": 5.0,
                 "unique_products": 3,
                 "purchase_span_days": 0,
+                "tenure_days": 150,
+                "return_rate": 0.75,
+                "lifecycle_stage": "Lapsing",
                 "country": "Germany",
             },
         ],
@@ -82,6 +96,36 @@ def _assignments() -> pd.DataFrame:
             "cluster": [10, 10, 20, 20],
         }
     )
+
+
+def _grouped_customer_features() -> pd.DataFrame:
+    profiles = (
+        (5, 20, 5000, 1000, 30, 250, 50, 80, 300, "United Kingdom"),
+        (60, 8, 800, 100, 10, 100, 12, 25, 150, "France"),
+        (240, 2, 100, 10, 2, 50, 5, 5, 20, "Germany"),
+    )
+    rows = []
+    for group, base in enumerate(profiles):
+        for offset in range(10):
+            rows.append(
+                {
+                    "customer_id": f"g{group}-{offset:02d}",
+                    "recency_days": base[0] + offset,
+                    "frequency": base[1] + offset,
+                    "monetary": base[2] + 10 * offset,
+                    "total_quantity": base[3] + 2 * offset,
+                    "active_days": base[4] + offset,
+                    "avg_order_value": base[5] + offset,
+                    "avg_items_per_invoice": base[6] + offset,
+                    "unique_products": base[7] + offset,
+                    "purchase_span_days": base[8] + offset,
+                    "tenure_days": 200 + offset,
+                    "return_rate": (offset % 3) / 10,
+                    "lifecycle_stage": "Active",
+                    "country": base[9],
+                }
+            )
+    return pd.DataFrame(rows, columns=CUSTOMER_FEATURE_COLUMNS)
 
 
 def test_profiled_customers_join_without_loss_and_preserve_assignment_order() -> None:
@@ -139,6 +183,56 @@ def test_missing_or_non_integer_cluster_assignments_are_rejected() -> None:
     fractional.loc[0, "cluster"] = 1.5
     with pytest.raises(ValueError, match="integer labels"):
         build_profiled_customers(_customer_features(), fractional)
+
+
+@pytest.mark.parametrize(
+    "cluster_labels",
+    ([0, 0, 1, 1], [0, 0, 0, 1], [-1, -1, 0, 1], [0.0, 0.0, 1.0, -1.0]),
+)
+def test_valid_non_negative_and_noise_labels_are_accepted(
+    cluster_labels: list[int | float],
+) -> None:
+    assignments = _assignments().astype({"cluster": float})
+    assignments["cluster"] = cluster_labels
+
+    profiled = build_profiled_customers(_customer_features(), assignments)
+
+    assert profiled["cluster"].tolist() == [int(label) for label in cluster_labels]
+
+
+@pytest.mark.parametrize("invalid_label", (-2, -3, -10, -2.0))
+def test_cluster_labels_below_the_noise_label_are_rejected(invalid_label: int | float) -> None:
+    assignments = _assignments().astype({"cluster": float})
+    assignments.loc[0, "cluster"] = invalid_label
+
+    with pytest.raises(ValueError, match="non-negative labels, with -1 reserved"):
+        build_profiled_customers(_customer_features(), assignments)
+
+
+@pytest.mark.parametrize(
+    ("model", "parameters", "max_label"),
+    (
+        ("kmeans", {"n_clusters": 3, "random_state": 42, "n_init": 20}, 2),
+        (
+            "agglomerative",
+            {"n_clusters": 3, "linkage": "ward", "metric": "euclidean"},
+            2,
+        ),
+        ("dbscan", {"eps": 1.5, "min_samples": 3}, 2),
+    ),
+)
+def test_profiling_accepts_the_labels_produced_by_each_algorithm(
+    model: str, parameters: dict[str, object], max_label: int
+) -> None:
+    features = _grouped_customer_features()
+    dataset = prepare_clustering_features(features)
+    assignments = fit_cluster_assignments(dataset, model, **parameters)
+    clusters = assignments["cluster"].astype(int)
+
+    assert set(clusters) <= set(range(max_label + 1)) | {-1}
+    profiles = build_segment_profiles(features, assignments)
+    assert profiles.customers["cluster"].tolist() == clusters.tolist()
+    assert profiles.noise_count == int(clusters.eq(-1).sum())
 
 
 def test_segment_summary_contains_counts_shares_means_and_medians() -> None:
@@ -270,3 +364,76 @@ def test_segment_totals_reconcile_with_customer_features() -> None:
     assert profiles.summary["total_quantity_total"].sum() == pytest.approx(
         profiles.customers["total_quantity"].sum()
     )
+
+
+@pytest.mark.parametrize(
+    ("tenure_days", "return_rate", "lifecycle_stage"),
+    [(0, 0.0, "New"), (90, 1.0, "New"), (200, 0.5, "Dormant")],
+)
+def test_valid_extended_features_are_accepted(
+    tenure_days: int, return_rate: float, lifecycle_stage: str
+) -> None:
+    features = _customer_features()
+    features.loc[0, "tenure_days"] = tenure_days
+    features.loc[0, "return_rate"] = return_rate
+    features.loc[0, "lifecycle_stage"] = lifecycle_stage
+
+    profiled = build_profiled_customers(features, _assignments())
+
+    row = profiled.set_index("customer_id").loc["A"]
+    assert row["tenure_days"] == tenure_days
+    assert row["return_rate"] == pytest.approx(return_rate)
+    assert row["lifecycle_stage"] == lifecycle_stage
+
+
+def test_zero_recency_is_accepted_by_profiling_validation() -> None:
+    features = _customer_features()
+    features.loc[0, "recency_days"] = 0
+
+    profiled = build_profiled_customers(features, _assignments())
+
+    assert profiled.set_index("customer_id").loc["A", "recency_days"] == 0
+
+
+def test_negative_recency_is_rejected_by_profiling_validation() -> None:
+    features = _customer_features()
+    features.loc[0, "recency_days"] = -1
+
+    with pytest.raises(ValueError, match="recency_days must be non-negative"):
+        build_profiled_customers(features, _assignments())
+
+
+@pytest.mark.parametrize("tenure_days", [-1, np.nan, np.inf])
+def test_invalid_tenure_days_are_rejected(tenure_days: float) -> None:
+    features = _customer_features()
+    features["tenure_days"] = features["tenure_days"].astype(float)
+    features.loc[0, "tenure_days"] = tenure_days
+
+    with pytest.raises(ValueError, match="tenure_days"):
+        build_profiled_customers(features, _assignments())
+
+
+@pytest.mark.parametrize("return_rate", [-0.1, 1.1, np.nan])
+def test_invalid_return_rates_are_rejected(return_rate: float) -> None:
+    features = _customer_features()
+    features.loc[0, "return_rate"] = return_rate
+
+    with pytest.raises(ValueError, match="return_rate"):
+        build_profiled_customers(features, _assignments())
+
+
+@pytest.mark.parametrize("lifecycle_stage", ["Unknown", None, np.nan])
+def test_invalid_lifecycle_stages_are_rejected(lifecycle_stage: object) -> None:
+    features = _customer_features()
+    features.loc[0, "lifecycle_stage"] = lifecycle_stage
+
+    with pytest.raises(ValueError, match="lifecycle stages"):
+        build_profiled_customers(features, _assignments())
+
+
+@pytest.mark.parametrize("column", ["tenure_days", "return_rate", "lifecycle_stage"])
+def test_missing_extended_columns_are_rejected(column: str) -> None:
+    features = _customer_features().drop(columns=column)
+
+    with pytest.raises(ValueError, match=f"missing required column.*{column}"):
+        build_profiled_customers(features, _assignments())

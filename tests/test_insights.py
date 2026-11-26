@@ -77,7 +77,8 @@ def test_high_value_less_recent_segment_uses_retention_strategy() -> None:
     assert insight["primary_objective"] == "Protect existing value"
     assert any("Purchasing is less recent" in risk for risk in insight["key_risks"])
     assert "monetary index 1.70" in insight["rationale"].lower()
-    assert "recency index 1.50" in insight["rationale"].lower()
+    assert "recency_days index 1.50" in insight["rationale"].lower()
+    assert "less recent purchasing" in insight["rationale"].lower()
 
 
 def test_low_value_infrequent_recent_segment_develops_frequency() -> None:
@@ -90,7 +91,7 @@ def test_low_value_infrequent_recent_segment_develops_frequency() -> None:
         "Purchasing is more recent" in opportunity for opportunity in insight["key_opportunities"]
     )
     assert any("Purchase frequency is below" in risk for risk in insight["key_risks"])
-    assert "repeat_purchase_rate (future measurement)" in insight["recommended_kpis"]
+    assert "repeat_purchase_rate" in insight["recommended_kpis"]
 
 
 def test_low_value_infrequent_inactive_segment_uses_low_cost_reactivation() -> None:
@@ -117,13 +118,123 @@ def test_neutral_segment_uses_low_priority_engagement_strategy() -> None:
     )
 
 
+def test_neutral_engagement_rationale_states_no_threshold_and_single_band() -> None:
+    insight = _single_insight()
+
+    rationale = insight["rationale"]
+    assert "no category threshold crossed among the category-driving indices" in rationale
+    assert (
+        "monetary index 1.00, frequency index 1.00 and recency index 1.00 are within "
+        "the 0.80-1.20 band"
+    ) in rationale
+    assert "fallback descriptive category" in rationale
+    assert "does not establish that engagement is the correct intervention" in rationale
+    assert "These measured signals support" not in rationale
+    assert "not evidence that the recommended actions change customer behaviour" in rationale
+
+
+@pytest.mark.parametrize(
+    ("indices", "outside_phrase", "within_phrase"),
+    (
+        (
+            {"recency_days": 1.50},
+            "recency index 1.50 is at or above the 1.20 upper threshold "
+            "(less recent purchasing)",
+            "monetary index 1.00 and frequency index 1.00 are within the 0.80-1.20 band",
+        ),
+        (
+            {"recency_days": 1.20},
+            "recency index 1.20 is at or above the 1.20 upper threshold "
+            "(less recent purchasing)",
+            "monetary index 1.00 and frequency index 1.00 are within the 0.80-1.20 band",
+        ),
+        (
+            {"recency_days": 0.80},
+            "recency index 0.80 is at or below the 0.80 lower threshold "
+            "(more recent purchasing)",
+            "monetary index 1.00 and frequency index 1.00 are within the 0.80-1.20 band",
+        ),
+        (
+            {"recency_days": 0.50},
+            "recency index 0.50 is at or below the 0.80 lower threshold "
+            "(more recent purchasing)",
+            "monetary index 1.00 and frequency index 1.00 are within the 0.80-1.20 band",
+        ),
+        (
+            {"frequency": 1.50},
+            "frequency index 1.50 is at or above the 1.20 upper threshold "
+            "(above-average purchase frequency)",
+            "monetary index 1.00 and recency index 1.00 are within the 0.80-1.20 band",
+        ),
+        (
+            {"frequency": 1.20},
+            "frequency index 1.20 is at or above the 1.20 upper threshold "
+            "(above-average purchase frequency)",
+            "monetary index 1.00 and recency index 1.00 are within the 0.80-1.20 band",
+        ),
+    ),
+)
+def test_engagement_rationale_reports_indices_outside_the_band(
+    indices: dict[str, float], outside_phrase: str, within_phrase: str
+) -> None:
+    insight = _single_insight(**indices)
+
+    assert insight["strategy_category"] == "ENGAGEMENT"
+    rationale = insight["rationale"]
+    assert outside_phrase in rationale
+    assert within_phrase in rationale
+    assert "no category threshold crossed" not in rationale
+    assert "These measured signals support" not in rationale
+    assert "fallback descriptive category" in rationale
+    assert "does not establish that engagement is the correct intervention" in rationale
+
+
+def test_engagement_rationale_uses_singular_neutral_wording_for_one_index() -> None:
+    insight = _single_insight(frequency=1.50, recency_days=1.50)
+
+    assert insight["strategy_category"] == "ENGAGEMENT"
+    rationale = insight["rationale"]
+    assert "frequency index 1.50" in rationale
+    assert "recency index 1.50" in rationale
+    assert "monetary index 1.00 is within the 0.80-1.20 band" in rationale
+    assert "no category threshold crossed" not in rationale
+    assert "These measured signals support" not in rationale
+
+
+@pytest.mark.parametrize(
+    ("indices", "category"),
+    (
+        ({"frequency": 0.79}, "VALUE_DEVELOPMENT"),
+        ({"frequency": 0.80}, "VALUE_DEVELOPMENT"),
+        ({"monetary": 0.79}, "VALUE_DEVELOPMENT"),
+        ({"monetary": 0.80}, "VALUE_DEVELOPMENT"),
+        ({"monetary": 1.20}, "LOYALTY"),
+        ({"monetary": 1.21}, "LOYALTY"),
+    ),
+)
+def test_low_frequency_and_off_band_monetary_cannot_reach_engagement(
+    indices: dict[str, float], category: str
+) -> None:
+    insight = _single_insight(**indices)
+
+    assert insight["strategy_category"] == category
+    assert insight["strategy_category"] != "ENGAGEMENT"
+
+
 def test_low_product_breadth_uses_cross_sell_strategy() -> None:
     insight = _single_insight(unique_products=0.7)
 
     assert insight["strategy_category"] == "CROSS_SELL"
     assert insight["priority"] == "Medium"
     assert insight["primary_objective"] == "Increase product breadth"
-    assert "Product breadth has measurable room to develop." in insight["key_opportunities"]
+    assert any(
+        opportunity.startswith("Product breadth has measurable room to develop")
+        for opportunity in insight["key_opportunities"]
+    )
+    assert any(
+        "unique_products index 0.70" in opportunity
+        for opportunity in insight["key_opportunities"]
+    )
     assert insight["recommended_kpis"] == (
         "unique_products",
         "avg_items_per_invoice",
@@ -241,3 +352,190 @@ def test_invalid_cluster_and_customer_count_are_rejected() -> None:
     invalid_count = _summary(_segment_record(1, "Segment", customer_count=0))
     with pytest.raises(ValueError, match="counts must be positive integers"):
         build_segment_insights(invalid_count)
+
+
+@pytest.mark.parametrize(
+    ("indices", "category", "phrases"),
+    (
+        (
+            {"monetary": 1.7, "frequency": 1.0, "recency_days": 1.5},
+            "RETENTION",
+            (
+                "monetary index 1.70",
+                "above-average monetary value",
+                "recency_days index 1.50",
+                "less recent purchasing",
+            ),
+        ),
+        (
+            {"monetary": 1.6, "frequency": 1.4, "recency_days": 1.0},
+            "LOYALTY",
+            (
+                "monetary index 1.60",
+                "above-average monetary value",
+                "frequency index 1.40",
+                "above-average purchase frequency",
+            ),
+        ),
+        (
+            {"monetary": 0.5, "frequency": 0.6, "recency_days": 1.5},
+            "REACTIVATION",
+            (
+                "frequency index 0.60",
+                "below-average purchase frequency",
+                "recency_days index 1.50",
+                "less recent purchasing",
+            ),
+        ),
+        (
+            {"monetary": 0.6, "frequency": 0.7, "recency_days": 1.0},
+            "VALUE_DEVELOPMENT",
+            (
+                "monetary index 0.60",
+                "below-average monetary value",
+                "frequency index 0.70",
+                "below-average purchase frequency",
+            ),
+        ),
+        (
+            {"unique_products": 0.7},
+            "CROSS_SELL",
+            ("unique_products index 0.70", "below-average product breadth"),
+        ),
+        (
+            {},
+            "ENGAGEMENT",
+            ("no category threshold crossed", "0.80-1.20 band"),
+        ),
+    ),
+)
+def test_rationale_cites_the_decisive_measured_signal(
+    indices: dict[str, float], category: str, phrases: tuple[str, ...]
+) -> None:
+    insight = _single_insight(**indices)
+
+    assert insight["strategy_category"] == category
+    rationale = insight["rationale"]
+    for phrase in phrases:
+        assert phrase in rationale
+    assert "descriptive association" in rationale
+    assert "not evidence that the recommended actions change customer behaviour" in rationale
+
+
+@pytest.mark.parametrize(
+    "indices",
+    (
+        {"monetary": 1.7, "frequency": 1.0, "recency_days": 1.5},
+        {"monetary": 1.6, "frequency": 1.4, "recency_days": 1.0},
+        {"monetary": 0.5, "frequency": 0.6, "recency_days": 1.5},
+        {"monetary": 0.6, "frequency": 0.7, "recency_days": 1.0},
+        {"unique_products": 0.7},
+    ),
+)
+def test_risks_and_opportunities_quote_measured_indices(indices: dict[str, float]) -> None:
+    insight = _single_insight(**indices)
+
+    for text in tuple(insight["key_risks"]) + tuple(insight["key_opportunities"]):
+        if "No strong relative" not in text:
+            assert "index " in text
+
+
+@pytest.mark.parametrize(
+    ("value", "category"),
+    ((1.19, "ENGAGEMENT"), (1.20, "LOYALTY"), (1.21, "LOYALTY")),
+)
+def test_high_monetary_threshold_includes_exactly_1_20(
+    value: float, category: str
+) -> None:
+    insight = _single_insight(monetary=value)
+
+    assert insight["strategy_category"] == category
+    assert ("above-average monetary value" in insight["rationale"]) is (value >= 1.20)
+
+
+@pytest.mark.parametrize(
+    ("value", "priority"),
+    ((1.19, "Medium"), (1.20, "High"), (1.21, "High")),
+)
+def test_high_frequency_threshold_includes_exactly_1_20(
+    value: float, priority: str
+) -> None:
+    insight = _single_insight(monetary=1.5, frequency=value)
+
+    assert insight["strategy_category"] == "LOYALTY"
+    assert insight["priority"] == priority
+    assert (
+        "above-average purchase frequency" in insight["rationale"]
+    ) is (value >= 1.20)
+
+
+@pytest.mark.parametrize(
+    ("value", "category"),
+    ((1.19, "LOYALTY"), (1.20, "RETENTION"), (1.21, "RETENTION")),
+)
+def test_high_recency_threshold_includes_exactly_1_20(
+    value: float, category: str
+) -> None:
+    insight = _single_insight(monetary=1.5, recency_days=value)
+
+    assert insight["strategy_category"] == category
+    assert ("less recent purchasing" in insight["rationale"]) is (value >= 1.20)
+
+
+@pytest.mark.parametrize(
+    ("value", "category"),
+    ((0.79, "VALUE_DEVELOPMENT"), (0.80, "VALUE_DEVELOPMENT"), (0.81, "ENGAGEMENT")),
+)
+def test_low_monetary_threshold_includes_exactly_0_80(
+    value: float, category: str
+) -> None:
+    insight = _single_insight(monetary=value)
+
+    assert insight["strategy_category"] == category
+    assert (
+        "below-average monetary value" in insight["rationale"]
+    ) is (value <= 0.80)
+
+
+@pytest.mark.parametrize(
+    ("value", "category"),
+    (
+        (0.79, "VALUE_DEVELOPMENT"),
+        (0.80, "VALUE_DEVELOPMENT"),
+        (0.81, "ENGAGEMENT"),
+    ),
+)
+def test_low_frequency_threshold_includes_exactly_0_80(
+    value: float, category: str
+) -> None:
+    insight = _single_insight(frequency=value)
+
+    assert insight["strategy_category"] == category
+    assert (
+        "below-average purchase frequency" in insight["rationale"]
+    ) is (value <= 0.80)
+
+
+@pytest.mark.parametrize(
+    ("value", "category"),
+    ((0.79, "CROSS_SELL"), (0.80, "CROSS_SELL"), (0.81, "ENGAGEMENT")),
+)
+def test_low_product_breadth_threshold_includes_exactly_0_80(
+    value: float, category: str
+) -> None:
+    insight = _single_insight(unique_products=value)
+
+    assert insight["strategy_category"] == category
+    assert (
+        "below-average product breadth" in insight["rationale"]
+    ) is (value <= 0.80)
+
+
+@pytest.mark.parametrize("value", (0.79, 0.80, 0.81))
+def test_recent_purchase_opportunity_includes_exactly_0_80(value: float) -> None:
+    insight = _single_insight(recency_days=value)
+    opportunity = "Purchasing is more recent than the overall population"
+
+    assert any(text.startswith(opportunity) for text in insight["key_opportunities"]) is (
+        value <= 0.80
+    )

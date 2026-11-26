@@ -10,8 +10,12 @@ from cbsi.app.views.shared import (
     historical_caption,
     metrics,
     priority_order,
+    segment_name,
+    segment_names,
     show_table,
 )
+from cbsi.churn.analysis import ABOVE_THRESHOLD_CATEGORY
+from cbsi.profiling import NOISE_CLUSTER, NOISE_SEGMENT_LABEL
 
 if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
@@ -19,7 +23,9 @@ if TYPE_CHECKING:
 
 def _headline_metrics(bundle: AnalysisBundle) -> None:
     metadata = bundle.metadata
-    high_risk = bundle.risk_distribution.set_index("risk_band").loc["High", "count"]
+    above_threshold = bundle.decision_distribution.set_index("decision_category").loc[
+        ABOVE_THRESHOLD_CATEGORY, "count"
+    ]
     metrics(
         (
             ("Full history · customers", f"{metadata.customer_count:,}"),
@@ -30,17 +36,22 @@ def _headline_metrics(bundle: AnalysisBundle) -> None:
                 str(bundle.current.selection.selected.n_clusters),
             ),
             ("Historical test · inactivity rate", f"{bundle.churn_split.test.prevalence:.1%}"),
-            ("Historical test · high-risk customers", f"{int(high_risk):,}"),
+            (
+                "Historical test · at-or-above threshold",
+                f"{int(above_threshold):,}",
+            ),
         )
     )
     st.caption(
         "Orders count distinct customer–invoice pairs. Inactivity is an observed historical "
-        "target; high risk is a model probability band, not a confirmed future loss."
+        "target; the at-or-above count is a threshold rule on "
+        f"{bundle.churn_decision.score_label_plural}, not a confirmed future loss."
     )
 
 
 def _eligibility(bundle: AnalysisBundle) -> None:
     metadata = bundle.metadata
+    quality = metadata.quality
     with st.expander("Purchase eligibility and order economics"):
         metrics(
             (
@@ -49,24 +60,58 @@ def _eligibility(bundle: AnalysisBundle) -> None:
                 ("Excluded transaction rows", f"{metadata.excluded_transaction_count:,}"),
                 ("Raw identified customers", f"{metadata.raw_customer_count:,}"),
                 ("Eligible customers", f"{metadata.customer_count:,}"),
-                ("Average order value", f"{metadata.average_order_value:,.2f}"),
+                ("Portfolio average order value", f"{metadata.average_order_value:,.2f}"),
+            )
+        )
+        metrics(
+            (
+                ("Duplicate rows", f"{quality.duplicate_rows:,}"),
+                ("Missing customer IDs", f"{quality.missing_customer_rows:,}"),
+                (
+                    "Classified return/cancellation rows",
+                    f"{quality.return_rows:,}",
+                ),
+                ("Usable return records", f"{quality.usable_return_rows:,}"),
+                (
+                    "Unusable return records",
+                    f"{quality.unusable_return_rows:,}",
+                ),
+                ("Invalid-date rows", f"{quality.invalid_date_rows:,}"),
+                ("Invalid-quantity rows", f"{quality.invalid_quantity_rows:,}"),
+                ("Invalid-price rows", f"{quality.invalid_price_rows:,}"),
             )
         )
         st.caption(
             f"Total eligible quantity: {metadata.total_quantity:,.2f}. Eligibility removes "
-            "duplicates, cancellations, invalid purchases and missing customer identifiers. "
-            "The excluded count is the complete funnel difference, not a reason-level breakdown."
+            "duplicates, returns and cancellations, invalid purchases and missing customer "
+            "identifiers. Every input row is counted once using the precedence: duplicate, "
+            "missing customer, return, invalid date, invalid quantity, invalid price. "
+            "Unusable return records are classified returns with an invalid date or a "
+            "non-finite quantity; they are a sub-count of classified returns, not an extra "
+            "excluded-row category, and are excluded from return-rate aggregation. Returns "
+            "with a missing customer ID are counted under missing customer IDs instead."
+        )
+        st.caption(
+            "Portfolio average order value = full-history monetary total ÷ distinct "
+            "customer–invoice pairs. The KPI registry's average order value (per customer) "
+            "is the unweighted mean of each customer's monetary ÷ order count; the two are "
+            "not interchangeable."
         )
 
 
 def _segment_charts(bundle: AnalysisBundle) -> None:
-    summary = bundle.current.profiles.summary
+    summary = bundle.current.profiles.summary.assign(
+        segment_display=segment_names(bundle.current.profiles.summary)
+    )
     left, right = st.columns(2)
     with left:
-        bar_chart(summary, "segment_label", "customer_count", "Full history · segment size")
+        bar_chart(summary, "segment_display", "customer_count", "Full history · segment size")
     with right:
         bar_chart(
-            summary, "segment_label", "monetary_total", "Full history · monetary contribution"
+            summary,
+            "segment_display",
+            "monetary_total",
+            "Full history · monetary contribution",
         )
     st.subheader("Full history · customer share and monetary contribution")
     st.scatter_chart(
@@ -74,22 +119,34 @@ def _segment_charts(bundle: AnalysisBundle) -> None:
         x="customer_share",
         y="monetary_total",
         size="customer_count",
-        color="segment_label",
+        color="segment_display",
     )
+    profiles = bundle.current.profiles
     st.caption(
-        "X: customer share (0–1) · Y: total monetary value · bubble size: customers. "
-        "Labels are behavior-derived; similarly worded labels can describe separate clusters."
+        "X: share of assigned, non-noise customers (0–1) · Y: total monetary value · bubble "
+        "size: customers. The cluster ID distinguishes identically labelled segments. Labels "
+        "are behavior-derived; similarly worded labels can describe separate clusters."
     )
+    if profiles.noise_count:
+        st.caption(
+            f"{NOISE_SEGMENT_LABEL}: {profiles.noise_count:,} full-history customers "
+            f"({profiles.noise_fraction:.1%}) are DBSCAN noise and excluded from these segment "
+            "charts and from the segment-share denominator."
+        )
     historical_caption(bundle)
+    is_noise = bundle.segment_churn["cluster"].eq(NOISE_CLUSTER)
+    historical = bundle.segment_churn.loc[~is_noise].assign(
+        segment_display=segment_names(bundle.segment_churn.loc[~is_noise])
+    )
     bar_chart(
-        bundle.segment_churn,
-        "segment_label",
+        historical,
+        "segment_display",
         "average_churn_probability",
-        "Historical test · predicted inactivity by historical segment",
+        f"Historical test · mean {bundle.churn_decision.score_label} by historical segment",
     )
     st.caption(
-        "Chart probabilities use a 0–1 scale and the historical cohort, "
-        "not full-history membership."
+        f"Chart values are mean {bundle.churn_decision.score_label_plural} over the historical "
+        "cohort, not full-history membership. DBSCAN noise is excluded from normal segment bars."
     )
 
 
@@ -97,23 +154,28 @@ def _focus_panels(bundle: AnalysisBundle) -> None:
     summary = bundle.current.profiles.summary
     largest = summary.loc[summary["customer_count"].idxmax()]
     valuable = summary.loc[summary["monetary_mean"].idxmax()]
-    risk = bundle.segment_churn.loc[bundle.segment_churn["average_churn_probability"].idxmax()]
+    normal_churn = bundle.segment_churn.loc[
+        ~bundle.segment_churn["cluster"].eq(NOISE_CLUSTER)
+    ]
+    risk = normal_churn.loc[normal_churn["average_churn_probability"].idxmax()]
     left, middle, right = st.columns(3)
     with left, st.container(border=True):
         st.subheader("Largest · full history")
-        st.write(largest["segment_label"])
+        st.write(segment_name(largest["segment_label"], largest["cluster"]))
         st.caption(
-            f"{int(largest['customer_count']):,} customers · {largest['customer_share']:.1%}"
+            f"{int(largest['customer_count']):,} customers · {largest['customer_share']:.1%} "
+            "of assigned, non-noise customers"
         )
     with middle, st.container(border=True):
         st.subheader("Highest value · full history")
-        st.write(valuable["segment_label"])
+        st.write(segment_name(valuable["segment_label"], valuable["cluster"]))
         st.caption(f"Mean monetary value per customer: {valuable['monetary_mean']:,.2f}")
     with right, st.container(border=True):
-        st.subheader("Highest risk · historical test")
-        st.write(risk["segment_label"])
+        st.subheader("Highest predicted inactivity · historical test")
+        st.write(segment_name(risk["segment_label"], risk["cluster"]))
         st.caption(
-            f"Average predicted inactivity probability: {risk['average_churn_probability']:.1%}"
+            f"Mean {bundle.churn_decision.score_label}: "
+            f"{risk['average_churn_probability']:.1%}"
         )
     st.subheader("Full history · opportunities to prioritize")
     top = priority_order(bundle.current.insights).head(3)
@@ -121,6 +183,7 @@ def _focus_panels(bundle: AnalysisBundle) -> None:
         top.loc[
             :,
             [
+                "cluster",
                 "segment_label",
                 "priority",
                 "primary_objective",

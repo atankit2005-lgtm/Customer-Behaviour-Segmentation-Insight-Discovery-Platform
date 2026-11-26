@@ -10,13 +10,42 @@ from cbsi.app.views.shared import (
     full_history_caption,
     histogram,
     label,
+    model_label,
+    segment_names,
     selection_details,
     show_table,
 )
-from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS
+from cbsi.clustering.stability import (
+    build_stability_report,
+    evaluate_selection_stability,
+)
+from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS, NUMERIC_FEATURE_COLUMNS
 
 if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
+
+STABILITY_DISPLAY_COLUMNS = (
+    "model",
+    "parameters",
+    "n_clusters",
+    "silhouette_score",
+    "coverage_fraction",
+    "noise_fraction",
+    "stability_successful",
+    "stability_failed",
+    "stability_ari_mean",
+    "stability_ari_std",
+    "stability_ari_median",
+    "stability_ari_lower",
+    "stability_non_noise_ari_mean",
+    "stability_non_noise_available",
+    "stability_non_noise_available_repetitions",
+    "stability_non_noise_unavailable_repetitions",
+    "stability_non_noise_reason",
+    "stability_noise_fraction_mean",
+    "stability_coverage_mean",
+    "stability_runtime_seconds",
+)
 
 
 def _heatmap(values: pd.DataFrame, statistic: str) -> None:
@@ -65,15 +94,32 @@ def _behavior_comparison(bundle: AnalysisBundle) -> None:
         return
     suffix = statistic.lower()
     summary = bundle.current.profiles.summary
-    comparison = summary.loc[:, ["segment_label", *[f"{item}_{suffix}" for item in features]]]
-    values = comparison.set_index("segment_label").rename(
-        columns={f"{feature}_{suffix}": label(feature) for feature in features}
+    comparison = summary.loc[
+        :,
+        [
+            "cluster",
+            "segment_label",
+            *[f"{item}_{suffix}" for item in features],
+        ],
+    ]
+    values = (
+        comparison.assign(segment_display=segment_names(summary))
+        .set_index("segment_display")
+        .loc[:, [f"{item}_{suffix}" for item in features]]
+        .rename(columns={f"{feature}_{suffix}": label(feature) for feature in features})
     )
-    show_table(values.reset_index(), height=300)
+    show_table(comparison, height=300)
     chart = values.reset_index().melt(
-        id_vars="segment_label", var_name="Feature", value_name="Value"
+        id_vars="segment_display", var_name="Feature", value_name="Value"
     )
-    st.bar_chart(chart, x="segment_label", y="Value", color="Feature", horizontal=True, stack=False)
+    st.bar_chart(
+        chart,
+        x="segment_display",
+        y="Value",
+        color="Feature",
+        horizontal=True,
+        stack=False,
+    )
     _heatmap(values, statistic)
     if statistic == "Index":
         st.caption(
@@ -87,17 +133,104 @@ def _behavior_comparison(bundle: AnalysisBundle) -> None:
         )
 
 
+def _stability_section(bundle: AnalysisBundle) -> None:
+    st.subheader("Clustering stability · empirical resampling")
+    config = bundle.config.stability
+    st.caption(
+        f"Configuration: {config.n_repetitions} repetitions · "
+        f"{config.sample_fraction:.0%} subsample without replacement · "
+        f"random seed {config.random_state} · lower bound at the "
+        f"{config.lower_percentile:g}th percentile. One eligible configuration per algorithm is "
+        "refitted on every subsample, including log1p and StandardScaler fitted inside that "
+        "subsample. Labels are aligned by customer ID and compared with the unchanged full-data "
+        "reference using the Adjusted Rand Index (ARI). ARI is label-ID invariant: 1 means an "
+        "identical partition grouping and about 0 means chance agreement. A high silhouette "
+        "score alone does not establish a stable solution. For DBSCAN, the noise percentage is "
+        "the noise customers divided by the total customers in that resample, and non-noise "
+        "coverage is the customers assigned to a non-noise cluster divided by the total "
+        "customers in that resample."
+    )
+    key = (st.session_state.get("analysis_fingerprint"), config)
+    if st.button("Run stability analysis", key="run_stability"):
+        if st.session_state.get("stability_key") != key:
+            with st.spinner("Refitting clustering preprocessing and models on subsamples…"):
+                results = evaluate_selection_stability(
+                    bundle.current.profiles.customers.loc[:, list(CUSTOMER_FEATURE_COLUMNS)],
+                    bundle.current.selection,
+                    config,
+                )
+            st.session_state["stability_results"] = results
+            st.session_state["stability_key"] = key
+    results = st.session_state.get("stability_results")
+    if results is None or st.session_state.get("stability_key") != key:
+        st.info(
+            "Stability analysis has not been run for this analysis. Select Run stability "
+            "analysis to refit the representative configurations on repeated subsamples."
+        )
+        return
+
+    report = build_stability_report(bundle.current.selection, results)
+    show_table(report.loc[:, list(STABILITY_DISPLAY_COLUMNS)], height=260)
+    for result in results:
+        if result.failed_repetitions:
+            st.warning(
+                f"{model_label(result.model)}: {result.failed_repetitions} of "
+                f"{result.repetitions_requested} repetitions failed. First reason: "
+                f"{result.failure_reasons[0]}"
+            )
+        if result.model == "dbscan":
+            noise = result.noise_fraction.mean if result.noise_fraction else float("nan")
+            coverage = result.coverage.mean if result.coverage else float("nan")
+            available = result.non_noise_available_repetitions
+            unavailable = result.non_noise_unavailable_repetitions
+            if available is None or unavailable is None:
+                conditional = "Conditional non-noise ARI counts are not available for this run."
+            else:
+                conditional = (
+                    f"Conditional non-noise ARI available in {available} of "
+                    f"{result.successful_repetitions} successful repetitions "
+                    f"({unavailable} unavailable)."
+                )
+            st.caption(
+                f"DBSCAN noise context · mean noise {noise:.1%} of each resample's customers · "
+                f"mean non-noise coverage {coverage:.1%} of each resample. {conditional} "
+                "Overall ARI includes noise assignments; conditional non-noise ARI uses only "
+                "customers assigned to non-noise clusters in both the reference and the resample."
+            )
+        if result.non_noise_reason:
+            st.caption(
+                f"{model_label(result.model)} conditional non-noise ARI: "
+                f"{result.non_noise_reason}"
+            )
+    st.caption(
+        "Stability results are empirical estimates under this resampling configuration, not "
+        "guarantees about future data. Noise coverage describes how many customers receive a "
+        "normal segment assignment; fewer noise points do not automatically mean a better model."
+    )
+
+
 def render(bundle: AnalysisBundle) -> None:
     st.title("Customer Segmentation")
     st.write("Explainable full-history profiles, backed by multi-algorithm validation.")
     full_history_caption(bundle)
     selection_details(bundle.current.selection, key="current_candidate_algorithms")
+    _stability_section(bundle)
+    profiles = bundle.current.profiles
     st.subheader("Full segment summary")
     st.caption(
         "All numeric means, medians and relative indices are included. Characteristics are "
-        "rendered as readable text. Cluster IDs are technical identifiers, not business labels."
+        "rendered as readable text. Cluster IDs are the stable segment identity; descriptive "
+        "labels are not unique. Customer share uses assigned, non-noise customers as the "
+        "denominator, so it excludes DBSCAN noise."
     )
-    show_table(bundle.current.profiles.summary, height=450)
+    show_table(profiles.summary, height=450)
+    if profiles.noise_count:
+        st.info(
+            f"Noise / Unassigned: {profiles.noise_count:,} customers "
+            f"({profiles.noise_fraction:.1%} of {profiles.total_customers:,}). DBSCAN noise "
+            "keeps its -1 customer-level assignment and remains in the Customer Explorer, but "
+            "it is excluded from segment profiles, labels, insights and normal segment summaries."
+        )
     _behavior_comparison(bundle)
     feature = st.selectbox(
         "Customer behavior distribution",
@@ -105,5 +238,8 @@ def render(bundle: AnalysisBundle) -> None:
         format_func=label,
         key="segmentation_histogram_feature",
     )
-    histogram(bundle.current.profiles.customers[feature], f"Full history · {label(feature)}")
-    st.caption("All eligible full-history customers; raw units, including distribution tails.")
+    histogram(profiles.customers[feature], f"Full history · {label(feature)}")
+    st.caption(
+        "All eligible full-history customers, including any noise/unassigned records; raw "
+        "units, including distribution tails."
+    )

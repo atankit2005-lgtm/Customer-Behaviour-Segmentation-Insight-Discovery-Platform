@@ -6,17 +6,26 @@ import numpy as np
 import pandas as pd
 
 from cbsi.churn.dataset import CHURN_TARGET_COLUMN, ChurnDataset
-from cbsi.churn.models import FittedChurnModel, predict_churn_probabilities
+from cbsi.churn.models import FittedChurnModel, predict_churn_probabilities, validate_threshold
+from cbsi.profiling.segments import NOISE_CLUSTER, NOISE_SEGMENT_LABEL
 
-RISK_BANDS: Final[tuple[str, ...]] = ("High", "Medium", "Low")
-HIGH_RISK_THRESHOLD: Final[float] = 0.70
-MEDIUM_RISK_THRESHOLD: Final[float] = 0.40
+ABOVE_THRESHOLD_CATEGORY: Final[str] = "At-or-above threshold"
+BELOW_THRESHOLD_CATEGORY: Final[str] = "Below threshold"
+DECISION_CATEGORIES: Final[tuple[str, ...]] = (
+    ABOVE_THRESHOLD_CATEGORY,
+    BELOW_THRESHOLD_CATEGORY,
+)
 PREDICTION_COLUMNS: Final[tuple[str, ...]] = (
     "customer_id",
     "actual_churn",
     "churn_probability",
     "churn_prediction",
-    "risk_band",
+    "decision_category",
+)
+DECISION_DISTRIBUTION_COLUMNS: Final[tuple[str, ...]] = (
+    "decision_category",
+    "count",
+    "share",
 )
 FEATURE_IMPORTANCE_COLUMNS: Final[tuple[str, ...]] = (
     "feature",
@@ -25,39 +34,72 @@ FEATURE_IMPORTANCE_COLUMNS: Final[tuple[str, ...]] = (
     "rank",
 )
 SEGMENT_CHURN_COLUMNS: Final[tuple[str, ...]] = (
+    "cluster",
     "segment_label",
     "customer_count",
     "average_churn_probability",
     "churn_rate",
-    "high_risk_customer_count",
-    "high_risk_share",
+    "above_threshold_customer_count",
+    "above_threshold_share",
+)
+SEGMENT_CHURN_NUMERIC_COLUMNS: Final[tuple[str, ...]] = (
+    "customer_count",
+    "average_churn_probability",
+    "churn_rate",
+    "above_threshold_customer_count",
+    "above_threshold_share",
 )
 
 
 def predict_churn_risk(
     model: FittedChurnModel,
     dataset: ChurnDataset,
+    *,
+    probabilities: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Build deterministic customer-level probabilities, predictions, and risk bands."""
-    probabilities = predict_churn_probabilities(model, dataset)
-    predictions = (probabilities >= model.threshold).astype(int)
-    risk_bands = np.select(
-        [probabilities >= HIGH_RISK_THRESHOLD, probabilities >= MEDIUM_RISK_THRESHOLD],
-        ["High", "Medium"],
-        default="Low",
+    """Build deterministic customer-level scores, decisions and two decision categories.
+
+    ``probabilities`` lets the caller supply calibrated test probabilities while keeping the
+    same threshold. The binary prediction and the category are derived from the single frozen
+    threshold, so ``churn_prediction == 1`` exactly matches the at-or-above category.
+    """
+    validate_threshold(model.threshold)
+    if probabilities is None:
+        scores = predict_churn_probabilities(model, dataset)
+    else:
+        scores = np.asarray(probabilities, dtype=float)
+    predictions = (scores >= model.threshold).astype(int)
+    decision_categories = np.where(
+        scores >= model.threshold,
+        ABOVE_THRESHOLD_CATEGORY,
+        BELOW_THRESHOLD_CATEGORY,
     )
     result = pd.DataFrame(
         {
             "customer_id": dataset.data["customer_id"].to_numpy(copy=True),
             "actual_churn": dataset.data[CHURN_TARGET_COLUMN].to_numpy(dtype=int, copy=True),
-            "churn_probability": probabilities,
+            "churn_probability": scores,
             "churn_prediction": predictions,
-            "risk_band": risk_bands,
+            "decision_category": decision_categories,
         },
         columns=PREDICTION_COLUMNS,
     )
     _validate_predictions(result, dataset.customer_count)
     return result
+
+
+def build_decision_distribution(predictions: pd.DataFrame) -> pd.DataFrame:
+    """Count the two threshold-derived decision categories without re-banding scores."""
+    _validate_predictions(predictions, len(predictions))
+    counts = (
+        predictions["decision_category"]
+        .value_counts()
+        .reindex(DECISION_CATEGORIES, fill_value=0)
+        .astype(int)
+    )
+    result = counts.rename("count").rename_axis("decision_category").reset_index()
+    result["share"] = result["count"] / len(predictions)
+    return result.loc[:, list(DECISION_DISTRIBUTION_COLUMNS)]
 
 
 def build_churn_feature_importance(model: FittedChurnModel) -> pd.DataFrame:
@@ -98,7 +140,14 @@ def build_segment_churn_summary(
     profiled_customers: pd.DataFrame,
     segment_summary: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Aggregate scored customers by behavior-derived Stage 7 segment labels."""
+    """Aggregate scored customers by stable cluster identity.
+
+    Display labels are descriptive and are not unique, so the cluster identifier is the
+    aggregation key. Two clusters that share an identical label therefore keep separate
+    rows. DBSCAN noise keeps its customer-level ``-1`` assignment and is aggregated under
+    an explicit ``Noise / Unassigned`` row instead of being dropped from the scored cohort
+    or treated as a genuine segment.
+    """
     _validate_segment_inputs(predictions, profiled_customers, segment_summary)
     assignments = profiled_customers.loc[:, ["customer_id", "cluster"]].copy(deep=True)
     labels = segment_summary.loc[:, ["cluster", "segment_label"]].copy(deep=True)
@@ -115,22 +164,38 @@ def build_segment_churn_summary(
         sort=False,
         validate="many_to_one",
     )
-    if joined["segment_label"].isna().any() or len(joined) != len(predictions):
-        raise ValueError("Every churn prediction must map to one segment label")
+    if len(joined) != len(predictions):
+        raise ValueError("Every churn prediction must map to exactly one assignment")
+    missing_label = joined["segment_label"].isna()
+    is_noise = joined["cluster"].eq(NOISE_CLUSTER)
+    if (missing_label & ~is_noise).any():
+        raise ValueError("Every non-noise churn prediction must map to one segment label")
+    if (is_noise & ~missing_label).any():
+        raise ValueError("DBSCAN noise must not be merged into a normal segment label")
+    joined.loc[missing_label, "segment_label"] = NOISE_SEGMENT_LABEL
 
-    joined["is_high_risk"] = joined["risk_band"].eq("High")
+    joined["is_above_threshold"] = joined["decision_category"].eq(ABOVE_THRESHOLD_CATEGORY)
     result = (
-        joined.groupby("segment_label", sort=True)
+        joined.groupby(["cluster", "segment_label"], sort=True)
         .agg(
             customer_count=("customer_id", "size"),
             average_churn_probability=("churn_probability", "mean"),
             churn_rate=("actual_churn", "mean"),
-            high_risk_customer_count=("is_high_risk", "sum"),
+            above_threshold_customer_count=("is_above_threshold", "sum"),
         )
         .reset_index()
     )
-    result["high_risk_customer_count"] = result["high_risk_customer_count"].astype(int)
-    result["high_risk_share"] = result["high_risk_customer_count"] / result["customer_count"]
+    result["cluster"] = result["cluster"].astype(int)
+    result["above_threshold_customer_count"] = result[
+        "above_threshold_customer_count"
+    ].astype(int)
+    result["above_threshold_share"] = (
+        result["above_threshold_customer_count"] / result["customer_count"]
+    )
+    result["_is_noise"] = result["cluster"].eq(NOISE_CLUSTER)
+    result = result.sort_values(
+        ["_is_noise", "cluster"], kind="stable"
+    ).drop(columns="_is_noise")
     result = result.loc[:, list(SEGMENT_CHURN_COLUMNS)]
     _validate_segment_output(result, len(predictions))
     return result
@@ -150,8 +215,11 @@ def _validate_predictions(predictions: pd.DataFrame, expected_customers: int) ->
         raise ValueError("Churn predictions must be binary")
     if not predictions["actual_churn"].isin([0, 1]).all():
         raise ValueError("Actual churn values must be binary")
-    if not predictions["risk_band"].isin(RISK_BANDS).all():
-        raise ValueError("Churn risk bands must be valid")
+    if not predictions["decision_category"].isin(DECISION_CATEGORIES).all():
+        raise ValueError("Churn decision categories must be valid")
+    above = predictions["decision_category"].eq(ABOVE_THRESHOLD_CATEGORY)
+    if not above.equals(predictions["churn_prediction"].eq(1)):
+        raise ValueError("Decision categories must match the binary churn prediction exactly")
 
 
 def _validate_segment_inputs(
@@ -184,16 +252,30 @@ def _validate_segment_inputs(
         raise ValueError("Profiled customer IDs must be unique and non-missing")
     if segment_summary["cluster"].duplicated().any():
         raise ValueError("Segment summary clusters must be unique")
+    if segment_summary["cluster"].eq(NOISE_CLUSTER).any():
+        raise ValueError("Segment summary must exclude DBSCAN noise")
+    if segment_summary["segment_label"].eq(NOISE_SEGMENT_LABEL).any():
+        raise ValueError("The DBSCAN noise label must not be treated as a business segment")
     if set(predictions["customer_id"]) != set(profiled_customers["customer_id"]):
         raise ValueError("Segment/churn join requires exact customer coverage")
 
 
 def _validate_segment_output(summary: pd.DataFrame, expected_customers: int) -> None:
+    if summary.columns.tolist() != list(SEGMENT_CHURN_COLUMNS):
+        raise ValueError("Segment churn summary does not match the required schema")
+    if summary["cluster"].duplicated().any():
+        raise ValueError("Segment churn summary requires one row per cluster identity")
+    if summary["cluster"].lt(NOISE_CLUSTER).any():
+        raise ValueError("Segment churn clusters must be non-negative or the noise label -1")
+    noise_rows = summary["cluster"].eq(NOISE_CLUSTER)
+    noise_label_rows = summary["segment_label"].eq(NOISE_SEGMENT_LABEL)
+    if not noise_rows.equals(noise_label_rows):
+        raise ValueError("Only the noise cluster may use the noise segment label")
     if summary["customer_count"].sum() != expected_customers:
         raise ValueError("Segment churn summary must preserve exact customer coverage")
-    numeric = summary.loc[:, list(SEGMENT_CHURN_COLUMNS[1:])].to_numpy(dtype=float)
+    numeric = summary.loc[:, list(SEGMENT_CHURN_NUMERIC_COLUMNS)].to_numpy(dtype=float)
     if not np.isfinite(numeric).all():
         raise ValueError("Segment churn summary values must be finite")
-    for column in ("average_churn_probability", "churn_rate", "high_risk_share"):
+    for column in ("average_churn_probability", "churn_rate", "above_threshold_share"):
         if not summary[column].between(0, 1).all():
             raise ValueError(f"Segment churn summary {column} must be in [0, 1]")

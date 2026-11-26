@@ -20,7 +20,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
 
-from cbsi.churn.dataset import CHURN_FEATURE_COLUMNS, CHURN_TARGET_COLUMN, ChurnDataset
+from cbsi.churn.dataset import (
+    CHURN_FEATURE_COLUMNS,
+    CHURN_TARGET_COLUMN,
+    ChurnDataset,
+    InsufficientClassDiversityError,
+)
 
 CHURN_MODEL_NAMES: Final[tuple[str, ...]] = (
     "logistic_regression",
@@ -28,6 +33,11 @@ CHURN_MODEL_NAMES: Final[tuple[str, ...]] = (
     "gradient_boosting",
 )
 DEFAULT_CLASSIFICATION_THRESHOLD: Final[float] = 0.50
+THRESHOLD_POLICY: Final[str] = (
+    "The operating threshold maximizes F1 on validation probabilities; ties go to higher "
+    "precision, then the higher threshold. F1 is a balanced error trade-off, not a monetary "
+    "cost model, and the threshold is frozen before the test snapshot is scored."
+)
 RANDOM_STATE: Final[int] = 42
 COMPARISON_COLUMNS: Final[tuple[str, ...]] = (
     "model",
@@ -89,7 +99,7 @@ def evaluate_churn_models(
     threshold: float = DEFAULT_CLASSIFICATION_THRESHOLD,
 ) -> tuple[ChurnModelResult, ...]:
     """Fit each benchmark on training data and evaluate on the later validation snapshot."""
-    _validate_threshold(threshold)
+    validate_threshold(threshold)
     if train.prediction_end > validation.observation_end:
         raise ValueError("Training labels must not extend beyond validation observation features")
 
@@ -130,7 +140,8 @@ def select_best_churn_model(
     rationale = (
         "Models were fitted on the training snapshot and ranked on the later validation snapshot.",
         "Average precision (PR-AUC) is primary; ROC-AUC and F1 are deterministic tie-breakers.",
-        f"Selected {selected.model_name} at the fixed threshold {selected.model.threshold:.2f}.",
+        f"The comparison table's {selected.model.threshold:.2f} threshold is for ranking only; "
+        "the operating threshold is selected separately on validation and frozen before test.",
     )
     return ChurnModelSelection(selected=selected, comparison=comparison, rationale=rationale)
 
@@ -142,7 +153,7 @@ def fit_churn_model(
     threshold: float = DEFAULT_CLASSIFICATION_THRESHOLD,
 ) -> FittedChurnModel:
     """Fit one deterministic supervised pipeline on one or more historical snapshots."""
-    _validate_threshold(threshold)
+    validate_threshold(threshold)
     if model_name not in CHURN_MODEL_NAMES:
         raise ValueError(f"Unsupported churn model: {model_name}")
     dataset_list = _dataset_tuple(datasets)
@@ -155,7 +166,9 @@ def fit_churn_model(
         ignore_index=True,
     )
     if set(target.unique()) != {0, 1}:
-        raise ValueError("Churn model training requires both target classes")
+        raise InsufficientClassDiversityError(
+            "Churn model training requires both target classes"
+        )
 
     estimator = Pipeline(
         [
@@ -177,17 +190,43 @@ def fit_churn_model(
 
 def evaluate_churn_model(model: FittedChurnModel, dataset: ChurnDataset) -> ChurnMetrics:
     """Evaluate one fitted model at its documented operating threshold."""
-    target = dataset.data[CHURN_TARGET_COLUMN].to_numpy(dtype=int)
-    probabilities = _predict_probabilities(model, dataset)
-    predictions = (probabilities >= model.threshold).astype(int)
+    return evaluate_churn_scores(
+        dataset,
+        _predict_probabilities(model, dataset),
+        threshold=model.threshold,
+    )
+
+
+def evaluate_churn_scores(
+    dataset: ChurnDataset,
+    probabilities: np.ndarray,
+    *,
+    threshold: float,
+) -> ChurnMetrics:
+    """Evaluate explicit scores at a supplied operating threshold.
+
+    Scores may be calibrated probabilities or uncalibrated model scores; the caller is
+    responsible for describing them correctly. Both target classes are required because
+    ROC-AUC and PR-AUC are undefined for a single-class snapshot.
+    """
+    validate_threshold(threshold)
+    target = _validated_target(dataset.data[CHURN_TARGET_COLUMN].to_numpy())
+    if set(np.unique(target).tolist()) != {0, 1}:
+        raise InsufficientClassDiversityError(
+            "Churn evaluation requires both target classes"
+        )
+    scores = _validated_scores(probabilities)
+    if scores.size != dataset.customer_count:
+        raise ValueError("Churn scores must contain one value per evaluated customer")
+    predictions = (scores >= threshold).astype(int)
     matrix = confusion_matrix(target, predictions, labels=[0, 1])
     true_negative, false_positive, false_negative, true_positive = (
         int(value) for value in matrix.ravel()
     )
     metrics = ChurnMetrics(
         positive_prevalence=float(target.mean()),
-        roc_auc=float(roc_auc_score(target, probabilities)),
-        pr_auc=float(average_precision_score(target, probabilities)),
+        roc_auc=float(roc_auc_score(target, scores)),
+        pr_auc=float(average_precision_score(target, scores)),
         precision=float(precision_score(target, predictions, zero_division=0)),
         recall=float(recall_score(target, predictions, zero_division=0)),
         f1=float(f1_score(target, predictions, zero_division=0)),
@@ -208,6 +247,47 @@ def evaluate_churn_model(model: FittedChurnModel, dataset: ChurnDataset) -> Chur
     ).all():
         raise ValueError("Churn evaluation metrics must be finite")
     return metrics
+
+
+def select_churn_threshold(
+    probabilities: np.ndarray,
+    target: np.ndarray,
+    *,
+    default: float = DEFAULT_CLASSIFICATION_THRESHOLD,
+) -> float:
+    """Choose the validation threshold that maximizes F1 with deterministic tie-breaking.
+
+    Candidate thresholds are the distinct validation scores strictly inside ``(0, 1)``; the
+    prediction rule is ``score >= threshold``. Ties on F1 are resolved by higher precision,
+    then by the higher threshold, so the result is independent of candidate input order. The
+    default is returned only when no candidate lies strictly inside ``(0, 1)``.
+    """
+    validate_threshold(default)
+    scores = _validated_scores(probabilities)
+    labels = _validated_target(target)
+    if scores.size != labels.size:
+        raise ValueError("Validation scores and labels must have the same length")
+    if set(np.unique(labels).tolist()) != {0, 1}:
+        raise InsufficientClassDiversityError(
+            "Churn threshold selection requires both target classes"
+        )
+    candidates = np.unique(scores[(scores > 0) & (scores < 1)])
+    if candidates.size == 0:
+        return float(default)
+
+    best_threshold = float(default)
+    best_key: tuple[float, float, float] | None = None
+    for threshold in candidates:
+        predictions = (scores >= threshold).astype(int)
+        key = (
+            float(f1_score(labels, predictions, zero_division=0)),
+            float(precision_score(labels, predictions, zero_division=0)),
+            float(threshold),
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_threshold = float(threshold)
+    return best_threshold
 
 
 def predict_churn_probabilities(
@@ -276,9 +356,36 @@ def _dataset_tuple(
     return tuple(ordered)
 
 
-def _validate_threshold(threshold: float) -> None:
-    if not np.isfinite(threshold) or not 0 < threshold < 1:
-        raise ValueError("Classification threshold must be finite and in (0, 1)")
+def validate_threshold(threshold: float) -> None:
+    """Reject thresholds that are not finite real numbers strictly inside (0, 1)."""
+    if isinstance(threshold, bool) or not isinstance(
+        threshold, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError("Classification threshold must be a real number in (0, 1)")
+    try:
+        value = float(threshold)
+    except (TypeError, OverflowError) as error:
+        raise ValueError("Classification threshold must be finite and in (0, 1)") from error
+    if not np.isfinite(value) or not 0 < value < 1:
+        raise ValueError("Classification threshold must be finite and strictly between 0 and 1")
+
+
+def _validated_scores(probabilities: np.ndarray) -> np.ndarray:
+    scores = np.asarray(probabilities, dtype=float)
+    if scores.ndim != 1:
+        raise ValueError("Churn scores must be a one-dimensional array")
+    if not np.isfinite(scores).all() or ((scores < 0) | (scores > 1)).any():
+        raise ValueError("Churn scores must be finite and in [0, 1]")
+    return scores
+
+
+def _validated_target(target: np.ndarray) -> np.ndarray:
+    labels = np.asarray(target)
+    if labels.ndim != 1:
+        raise ValueError("Churn target must be one-dimensional")
+    if not np.isin(labels, [0, 1]).all():
+        raise ValueError("Churn target values must be binary (0 or 1)")
+    return labels.astype(int)
 
 
 def _selection_key(result: ChurnModelResult) -> tuple[float, float, float, str]:

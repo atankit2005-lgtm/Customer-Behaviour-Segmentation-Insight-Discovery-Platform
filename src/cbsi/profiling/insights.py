@@ -7,7 +7,8 @@ import pandas as pd
 from pandas.api.types import is_numeric_dtype
 
 from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS
-from cbsi.profiling.segments import SUMMARY_COLUMNS
+from cbsi.profiling.kpis import KPI_REGISTRY
+from cbsi.profiling.segments import NOISE_CLUSTER, NOISE_SEGMENT_LABEL, SUMMARY_COLUMNS
 
 STRATEGY_CATEGORIES: Final[tuple[str, ...]] = (
     "RETENTION",
@@ -20,6 +21,11 @@ STRATEGY_CATEGORIES: Final[tuple[str, ...]] = (
 PRIORITIES: Final[tuple[str, ...]] = ("High", "Medium", "Low")
 HIGH_INDEX_THRESHOLD: Final[float] = 1.20
 LOW_INDEX_THRESHOLD: Final[float] = 0.80
+_MEASURE_LABELS: Final[dict[str, str]] = {
+    "monetary": "monetary value",
+    "frequency": "purchase frequency",
+    "unique_products": "product breadth",
+}
 
 INSIGHT_COLUMNS: Final[tuple[str, ...]] = (
     "cluster",
@@ -80,13 +86,13 @@ _OBJECTIVE_KPIS: Final[dict[str, tuple[str, ...]]] = {
         "recency_days",
         "frequency",
         "active_days",
-        "repeat_purchase_rate (future measurement)",
+        "repeat_purchase_rate",
     ),
     "Increase purchase frequency": (
         "frequency",
         "active_days",
         "recency_days",
-        "repeat_purchase_rate (future measurement)",
+        "repeat_purchase_rate",
     ),
     "Increase customer value": (
         "monetary",
@@ -198,21 +204,45 @@ def _primary_objective(category: str, indices: dict[str, float]) -> str:
 def _key_opportunities(indices: dict[str, float]) -> tuple[str, ...]:
     opportunities = []
     if indices["recency_days"] <= LOW_INDEX_THRESHOLD:
-        opportunities.append("Purchasing is more recent than the overall population.")
+        opportunities.append(
+            "Purchasing is more recent than the overall population "
+            f"(recency_days index {indices['recency_days']:.2f})."
+        )
     if indices["frequency"] >= HIGH_INDEX_THRESHOLD:
-        opportunities.append("Purchase frequency is above the overall population.")
+        opportunities.append(
+            "Purchase frequency is above the overall population "
+            f"(frequency index {indices['frequency']:.2f})."
+        )
     if indices["monetary"] >= HIGH_INDEX_THRESHOLD:
-        opportunities.append("Monetary value is above the overall population.")
+        opportunities.append(
+            "Monetary value is above the overall population "
+            f"(monetary index {indices['monetary']:.2f})."
+        )
     if indices["avg_order_value"] >= HIGH_INDEX_THRESHOLD:
-        opportunities.append("Average order value is above the overall population.")
+        opportunities.append(
+            "Average order value is above the overall population "
+            f"(avg_order_value index {indices['avg_order_value']:.2f})."
+        )
     if indices["unique_products"] >= HIGH_INDEX_THRESHOLD:
-        opportunities.append("Product breadth is above the overall population.")
+        opportunities.append(
+            "Product breadth is above the overall population "
+            f"(unique_products index {indices['unique_products']:.2f})."
+        )
     if indices["frequency"] <= LOW_INDEX_THRESHOLD:
-        opportunities.append("Purchase frequency has measurable room to develop.")
+        opportunities.append(
+            "Purchase frequency has measurable room to develop "
+            f"(frequency index {indices['frequency']:.2f})."
+        )
     if indices["unique_products"] <= LOW_INDEX_THRESHOLD:
-        opportunities.append("Product breadth has measurable room to develop.")
+        opportunities.append(
+            "Product breadth has measurable room to develop "
+            f"(unique_products index {indices['unique_products']:.2f})."
+        )
     if indices["monetary"] <= LOW_INDEX_THRESHOLD:
-        opportunities.append("Customer value has measurable room to develop.")
+        opportunities.append(
+            "Customer value has measurable room to develop "
+            f"(monetary index {indices['monetary']:.2f})."
+        )
     if not opportunities:
         opportunities.append(
             "No strong relative opportunity signal; maintain baseline measurement."
@@ -223,17 +253,35 @@ def _key_opportunities(indices: dict[str, float]) -> tuple[str, ...]:
 def _key_risks(indices: dict[str, float]) -> tuple[str, ...]:
     risks = []
     if indices["recency_days"] >= HIGH_INDEX_THRESHOLD:
-        risks.append("Purchasing is less recent than the overall population.")
+        risks.append(
+            "Purchasing is less recent than the overall population "
+            f"(recency_days index {indices['recency_days']:.2f})."
+        )
     if indices["frequency"] <= LOW_INDEX_THRESHOLD:
-        risks.append("Purchase frequency is below the overall population.")
+        risks.append(
+            "Purchase frequency is below the overall population "
+            f"(frequency index {indices['frequency']:.2f})."
+        )
     if indices["monetary"] <= LOW_INDEX_THRESHOLD:
-        risks.append("Monetary value is below the overall population.")
+        risks.append(
+            "Monetary value is below the overall population "
+            f"(monetary index {indices['monetary']:.2f})."
+        )
     if indices["active_days"] <= LOW_INDEX_THRESHOLD:
-        risks.append("Active purchase days are below the overall population.")
+        risks.append(
+            "Active purchase days are below the overall population "
+            f"(active_days index {indices['active_days']:.2f})."
+        )
     if indices["unique_products"] <= LOW_INDEX_THRESHOLD:
-        risks.append("Product breadth is below the overall population.")
+        risks.append(
+            "Product breadth is below the overall population "
+            f"(unique_products index {indices['unique_products']:.2f})."
+        )
     if indices["avg_order_value"] <= LOW_INDEX_THRESHOLD:
-        risks.append("Average order value is below the overall population.")
+        risks.append(
+            "Average order value is below the overall population "
+            f"(avg_order_value index {indices['avg_order_value']:.2f})."
+        )
     if not risks:
         risks.append("No strong relative risk signal; continue monitoring recency and frequency.")
     return tuple(risks[:3])
@@ -244,16 +292,121 @@ def _rationale(
     objective: str,
     indices: dict[str, float],
 ) -> str:
-    value_signal = _level(indices["monetary"], "monetary value")
-    frequency_signal = _level(indices["frequency"], "purchase frequency")
-    recency_signal = _recency_level(indices["recency_days"])
+    if category == "ENGAGEMENT":
+        return _engagement_rationale(indices)
     return (
-        f"Monetary index {indices['monetary']:.2f} indicates {value_signal}; "
-        f"frequency index {indices['frequency']:.2f} indicates {frequency_signal}; "
-        f"recency index {indices['recency_days']:.2f} indicates {recency_signal}. "
+        f"Decisive measured signals: {_decisive_signals(category, indices)}. "
         f"These measured signals support the {category.lower().replace('_', ' ')} strategy "
-        f"and the objective to {objective.lower()}."
+        f"and the objective to {objective.lower()}. This is a descriptive association in the "
+        "full-history cohort, not evidence that the recommended actions change customer "
+        "behaviour."
     )
+
+
+def _engagement_rationale(indices: dict[str, float]) -> str:
+    return (
+        "Decisive measured signals: none for category selection; "
+        f"{_engagement_signals(indices)} "
+        "ENGAGEMENT is the fallback descriptive category because no higher-priority "
+        "strategy rule matched. This does not establish that engagement is the correct "
+        "intervention. This is a descriptive association in the full-history cohort, not "
+        "evidence that the recommended actions change customer behaviour."
+    )
+
+
+def _engagement_signals(indices: dict[str, float]) -> str:
+    neutral: list[str] = []
+    outside: list[str] = []
+    for feature in ("monetary", "frequency", "recency_days"):
+        index = indices[feature]
+        if feature == "recency_days":
+            if index >= HIGH_INDEX_THRESHOLD:
+                outside.append(
+                    f"recency index {index:.2f} is at or above the 1.20 upper threshold "
+                    "(less recent purchasing)"
+                )
+            elif index <= LOW_INDEX_THRESHOLD:
+                outside.append(
+                    f"recency index {index:.2f} is at or below the 0.80 lower threshold "
+                    "(more recent purchasing)"
+                )
+            else:
+                neutral.append(f"recency index {index:.2f}")
+        elif index >= HIGH_INDEX_THRESHOLD:
+            outside.append(
+                f"{feature} index {index:.2f} is at or above the 1.20 upper threshold "
+                f"({_level(index, _MEASURE_LABELS[feature])})"
+            )
+        elif index <= LOW_INDEX_THRESHOLD:
+            outside.append(
+                f"{feature} index {index:.2f} is at or below the 0.80 lower threshold "
+                f"({_level(index, _MEASURE_LABELS[feature])})"
+            )
+        else:
+            neutral.append(f"{feature} index {index:.2f}")
+
+    if not outside:
+        return (
+            "no category threshold crossed among the category-driving indices; "
+            f"{_within_band_text(neutral)}."
+        )
+    sentence = (
+        "outside the 0.80-1.20 band among the category-driving indices: "
+        f"{_join_and(outside)}"
+    )
+    if neutral:
+        sentence = f"{sentence}; {_within_band_text(neutral)}"
+    return f"{sentence}."
+
+
+def _within_band_text(items: list[str]) -> str:
+    verb = "is" if len(items) == 1 else "are"
+    return f"{_join_and(items)} {verb} within the 0.80-1.20 band"
+
+
+def _join_and(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _decisive_signals(category: str, indices: dict[str, float]) -> str:
+    if category == "RETENTION":
+        features = ("monetary", "recency_days")
+    elif category == "LOYALTY":
+        features = (
+            ("monetary", "frequency")
+            if indices["frequency"] >= HIGH_INDEX_THRESHOLD
+            else ("monetary",)
+        )
+    elif category == "REACTIVATION":
+        features = ("frequency", "recency_days")
+    elif category == "VALUE_DEVELOPMENT":
+        features = tuple(
+            feature
+            for feature, low in (
+                ("monetary", indices["monetary"] <= LOW_INDEX_THRESHOLD),
+                ("frequency", indices["frequency"] <= LOW_INDEX_THRESHOLD),
+            )
+            if low
+        )
+        if not features:
+            features = ("monetary", "frequency")
+    elif category == "CROSS_SELL":
+        features = ("unique_products",)
+    else:
+        raise ValueError(f"No decisive-signal template for strategy category {category}")
+    return "; ".join(_signal_phrase(feature, indices[feature]) for feature in features)
+
+
+def _signal_phrase(feature: str, index: float) -> str:
+    if feature == "recency_days":
+        measure = _recency_level(index)
+    else:
+        measure = _level(index, _MEASURE_LABELS[feature])
+    return f"{feature} index {index:.2f} ({measure})"
 
 
 def _level(index: float, measure: str) -> str:
@@ -280,6 +433,10 @@ def _validate_segment_summary(segment_summary: pd.DataFrame) -> None:
         raise ValueError("Segment summary must not be empty")
     if segment_summary["cluster"].duplicated().any():
         raise ValueError("Segment summary clusters must be unique")
+    if segment_summary["cluster"].eq(NOISE_CLUSTER).any():
+        raise ValueError("DBSCAN noise must be excluded from segment insights")
+    if segment_summary["segment_label"].eq(NOISE_SEGMENT_LABEL).any():
+        raise ValueError("The DBSCAN noise label must not be treated as a business segment")
     if (
         segment_summary["segment_label"].isna().any()
         or not segment_summary["segment_label"]
@@ -360,3 +517,13 @@ def _validate_insights(insights: pd.DataFrame, expected_segments: int) -> None:
             .all()
         ):
             raise ValueError(f"Insight output {column} values must be non-empty tuples")
+    unknown_kpis = sorted(
+        {
+            key
+            for values in insights["recommended_kpis"]
+            for key in values
+            if key not in KPI_REGISTRY
+        }
+    )
+    if unknown_kpis:
+        raise ValueError(f"Insight output recommends unregistered KPI(s): {unknown_kpis}")

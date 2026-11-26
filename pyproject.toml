@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,36 +7,21 @@ name = "customer-behaviour-segmentation-insight-discovery-platform"
 version = "0.1.0"
 description = "End-to-end customer behaviour segmentation and churn insight platform."
 readme = "README.md"
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 authors = [
     { name = "Customer Behaviour Segmentation & Insight Discovery Platform Team" }
 ]
 dependencies = [
-    "joblib>=1.4",
-    "pydantic>=2.8",
-]
-
-[dependency-groups]
-data = [
     "numpy>=2.1",
     "pandas>=2.2",
-    "scipy>=1.14",
+    "scikit-learn>=1.6",
     "openpyxl>=3.1",
-]
-
-ml = [
-    "scikit-learn>=1.5",
-    "xgboost>=2.1",
-    "lightgbm>=4.5",
-]
-
-app = [
-    "streamlit>=1.40",
     "matplotlib>=3.9",
-    "seaborn>=0.13",
+    "streamlit>=1.66",
 ]
 
+[project.optional-dependencies]
 dev = [
     "pytest>=8.3",
     "pytest-cov>=5.0",
@@ -53,19 +38,21 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "slow: opt-in real-workbook integration test (requires CBSI_REAL_WORKBOOK)",
+]
 
 [tool.ruff]
 line-length = 100
-target-version = "py314"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.11"
 warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 check_untyped_defs = true
 no_implicit_optional = true
-

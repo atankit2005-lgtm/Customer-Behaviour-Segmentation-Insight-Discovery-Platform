@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 
-from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS, NUMERIC_FEATURE_COLUMNS
+from cbsi.features.customer import (
+    CUSTOMER_FEATURE_COLUMNS,
+    LIFECYCLE_STAGES,
+    NUMERIC_FEATURE_COLUMNS,
+    STRICTLY_POSITIVE_FEATURE_COLUMNS,
+)
 
 PROFILED_CUSTOMER_COLUMNS: Final[tuple[str, ...]] = (
     "customer_id",
@@ -24,6 +29,8 @@ LABEL_FEATURES: Final[tuple[str, ...]] = (
     "avg_order_value",
 )
 LABEL_MIN_RELATIVE_DEVIATION: Final[float] = 0.10
+NOISE_CLUSTER: Final[int] = -1
+NOISE_SEGMENT_LABEL: Final[str] = "Noise / Unassigned"
 
 _LABEL_PHRASES: Final[dict[str, tuple[str, str]]] = {
     "recency_days": ("Recent", "Less-Recent"),
@@ -69,10 +76,24 @@ SUMMARY_COLUMNS: Final[tuple[str, ...]] = (
 
 @dataclass(frozen=True)
 class SegmentProfiles:
-    """Customer-level assignments and their segment-level analytical summary."""
+    """Customer-level assignments plus a summary of genuine, non-noise segments."""
 
     customers: pd.DataFrame
     summary: pd.DataFrame
+    noise_count: int = 0
+    noise_fraction: float = 0.0
+
+    @property
+    def total_customers(self) -> int:
+        return len(self.customers)
+
+    @property
+    def assigned_customers(self) -> int:
+        return len(self.customers) - self.noise_count
+
+    @property
+    def noise_label(self) -> str:
+        return NOISE_SEGMENT_LABEL
 
 
 def build_profiled_customers(
@@ -112,14 +133,22 @@ def build_profiled_customers(
 
 
 def build_segment_summary(profiled_customers: pd.DataFrame) -> pd.DataFrame:
-    """Summarize profiles; a recency index below 1 indicates more recent purchasing."""
+    """Summarize genuine segments only; DBSCAN noise (-1) is not a customer segment.
+
+    A recency index below 1 indicates more recent purchasing. Relative indices use the
+    non-noise assigned population as their baseline so noise customers cannot distort
+    segment naming or business interpretation.
+    """
     _validate_profiled_customers(profiled_customers)
     working = profiled_customers.loc[:, list(PROFILED_CUSTOMER_COLUMNS)].copy(deep=True)
-    total_customers = len(working)
-    overall_means = working.loc[:, list(NUMERIC_FEATURE_COLUMNS)].mean()
+    assigned = working.loc[working["cluster"].ne(NOISE_CLUSTER)]
+    if assigned.empty:
+        raise ValueError("No non-noise customer segments are available to profile")
+    total_customers = len(assigned)
+    overall_means = assigned.loc[:, list(NUMERIC_FEATURE_COLUMNS)].mean()
 
     records = []
-    for cluster, segment in working.groupby("cluster", sort=True):
+    for cluster, segment in assigned.groupby("cluster", sort=True):
         customer_count = len(segment)
         country_counts = (
             segment.groupby("country", sort=False)
@@ -167,10 +196,22 @@ def build_segment_profiles(
     customer_features: pd.DataFrame,
     assignments: pd.DataFrame,
 ) -> SegmentProfiles:
-    """Build aligned customer profiles and their deterministic segment summary."""
+    """Build aligned customer profiles and their deterministic non-noise segment summary.
+
+    DBSCAN noise keeps its ``-1`` label in ``customers`` and remains part of the customer
+    population; it is excluded from ``summary``, segment labels and business insights.
+    """
     customers = build_profiled_customers(customer_features, assignments)
     summary = build_segment_summary(customers)
-    return SegmentProfiles(customers=customers, summary=summary)
+    noise_count = int(customers["cluster"].eq(NOISE_CLUSTER).sum())
+    if summary["customer_count"].sum() + noise_count != len(customers):
+        raise ValueError("Segment and noise counts must reconcile with the customer population")
+    return SegmentProfiles(
+        customers=customers,
+        summary=summary,
+        noise_count=noise_count,
+        noise_fraction=noise_count / len(customers) if len(customers) else 0.0,
+    )
 
 
 def _validate_customer_features(customer_features: pd.DataFrame) -> None:
@@ -192,10 +233,34 @@ def _validate_customer_features(customer_features: pd.DataFrame) -> None:
     values = customer_features.loc[:, list(NUMERIC_FEATURE_COLUMNS)].to_numpy(dtype=float)
     if not np.isfinite(values).all():
         raise ValueError("Customer numeric features must be finite")
-    if customer_features.loc[:, list(NUMERIC_FEATURE_COLUMNS[:-1])].le(0).any().any():
+    if customer_features["recency_days"].lt(0).any():
+        raise ValueError("recency_days must be non-negative")
+    positive = customer_features.loc[:, list(STRICTLY_POSITIVE_FEATURE_COLUMNS)]
+    if positive.le(0).any().any():
         raise ValueError("Customer numeric features must be positive")
     if customer_features["purchase_span_days"].lt(0).any():
         raise ValueError("purchase_span_days must be non-negative")
+
+    if not is_numeric_dtype(customer_features["tenure_days"]):
+        raise ValueError("Customer feature tenure_days must be numeric")
+    tenure = customer_features["tenure_days"].to_numpy(dtype=float)
+    if not np.isfinite(tenure).all() or (tenure < 0).any():
+        raise ValueError("Customer tenure_days must be finite and non-negative")
+
+    if not is_numeric_dtype(customer_features["return_rate"]):
+        raise ValueError("Customer feature return_rate must be numeric")
+    return_rate = customer_features["return_rate"].to_numpy(dtype=float)
+    if not np.isfinite(return_rate).all():
+        raise ValueError("Customer return_rate must be finite")
+    if ((return_rate < 0) | (return_rate > 1)).any():
+        raise ValueError("Customer return_rate must be between 0 and 1")
+
+    stages = customer_features["lifecycle_stage"]
+    if stages.isna().any():
+        raise ValueError("Customer lifecycle stages must not be missing")
+    if not stages.isin(LIFECYCLE_STAGES).all():
+        raise ValueError("Customer lifecycle stages must use the documented labels")
+
     if customer_features["country"].isna().any():
         raise ValueError("Customer countries must not be missing")
     if (
@@ -222,6 +287,10 @@ def _validate_assignments(assignments: pd.DataFrame) -> None:
         raise ValueError("Cluster assignments must be finite and not missing")
     if not np.equal(clusters, np.floor(clusters)).all():
         raise ValueError("Cluster assignments must be integer labels")
+    if (clusters < NOISE_CLUSTER).any():
+        raise ValueError(
+            "Cluster assignments must use non-negative labels, with -1 reserved for DBSCAN noise"
+        )
 
 
 def _validate_profiled_customers(profiled_customers: pd.DataFrame) -> None:
@@ -294,6 +363,8 @@ def _validate_summary(summary: pd.DataFrame, total_customers: int) -> None:
         raise ValueError("Segment summary must not be empty")
     if summary["cluster"].duplicated().any():
         raise ValueError("Segment summary requires one row per cluster")
+    if summary["cluster"].eq(NOISE_CLUSTER).any():
+        raise ValueError("DBSCAN noise must be excluded from segment summaries")
     if summary["customer_count"].sum() != total_customers:
         raise ValueError("Segment counts must sum to the profiled customer population")
     if not np.isclose(summary["customer_share"].sum(), 1.0):

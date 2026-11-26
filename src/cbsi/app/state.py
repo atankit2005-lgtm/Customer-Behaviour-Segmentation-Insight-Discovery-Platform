@@ -14,11 +14,12 @@ DEFAULT_WORKBOOK = PROJECT_ROOT / "data" / "raw" / "online_retail_II.xlsx"
 EXPLORER_KEYS = (
     "explorer_segments",
     "explorer_countries",
-    "explorer_risk_bands",
+    "explorer_decision_categories",
     "explorer_probability",
     "explorer_search",
     "selected_customer",
 )
+STABILITY_KEYS = ("stability_results", "stability_key")
 
 
 def initialize_state() -> None:
@@ -62,7 +63,7 @@ def clear_analysis() -> None:
     st.session_state["analysis_bundle"] = None
     st.session_state["analysis_fingerprint"] = None
     st.session_state["analysis_error"] = None
-    for key in EXPLORER_KEYS:
+    for key in (*EXPLORER_KEYS, *STABILITY_KEYS):
         st.session_state.pop(key, None)
 
 
@@ -72,7 +73,7 @@ def invalidate_stale_analysis() -> bool:
         return False
     try:
         current = source_fingerprint(st.session_state["dataset_path"])
-    except OSError, ValueError:
+    except (OSError, ValueError):
         clear_analysis()
         return True
     if previous != current:

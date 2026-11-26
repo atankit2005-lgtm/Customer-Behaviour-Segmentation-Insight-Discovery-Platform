@@ -11,23 +11,29 @@ from cbsi.app.views.shared import (
     historical_caption,
     insight_details,
     metrics,
+    segment_name,
     show_table,
 )
-from cbsi.churn.analysis import HIGH_RISK_THRESHOLD, MEDIUM_RISK_THRESHOLD, RISK_BANDS
+from cbsi.churn.analysis import DECISION_CATEGORIES
 from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS
+from cbsi.profiling import NOISE_CLUSTER, NOISE_SEGMENT_LABEL
 
 if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
 
 DISPLAY_COLUMNS = (
     "customer_id",
+    "cluster",
     "segment_label",
     "country",
-    "risk_band",
+    "decision_category",
     "churn_probability",
     "actual_churn",
     "churn_prediction",
     *NUMERIC_FEATURE_COLUMNS,
+    "tenure_days",
+    "return_rate",
+    "lifecycle_stage",
 )
 
 
@@ -37,7 +43,16 @@ def _filters(bundle: AnalysisBundle) -> pd.DataFrame:
         st.subheader("Narrow the historical cohort")
         left, middle, right = st.columns(3)
         with left:
-            segment_options = sorted(customers["segment_label"].dropna().unique().tolist())
+            identities = (
+                customers.loc[:, ["cluster", "segment_label"]]
+                .drop_duplicates()
+                .sort_values(["segment_label", "cluster"], kind="stable")
+            )
+            identity_clusters = {
+                segment_name(row.segment_label, row.cluster): int(row.cluster)
+                for row in identities.itertuples()
+            }
+            segment_options = list(identity_clusters)
             segments = st.multiselect(
                 "Historical segments",
                 segment_options,
@@ -50,11 +65,14 @@ def _filters(bundle: AnalysisBundle) -> pd.DataFrame:
                 "Countries", country_options, default=country_options, key="explorer_countries"
             )
         with right:
-            risks = st.multiselect(
-                "Risk bands", RISK_BANDS, default=list(RISK_BANDS), key="explorer_risk_bands"
+            decisions = st.multiselect(
+                "Decision categories",
+                DECISION_CATEGORIES,
+                default=list(DECISION_CATEGORIES),
+                key="explorer_decision_categories",
             )
         probability = st.slider(
-            "Predicted inactivity probability range",
+            "Predicted inactivity score range",
             min_value=0.0,
             max_value=1.0,
             value=(0.0, 1.0),
@@ -66,30 +84,40 @@ def _filters(bundle: AnalysisBundle) -> pd.DataFrame:
             "Customer ID contains", key="explorer_search", help="Literal substring, not a regex."
         )
         st.caption(
-            "Empty segment, country or risk selections match no customers. "
-            f"High ≥ {HIGH_RISK_THRESHOLD:.0%}; medium ≥ {MEDIUM_RISK_THRESHOLD:.0%} and "
-            f"< {HIGH_RISK_THRESHOLD:.0%}; low < {MEDIUM_RISK_THRESHOLD:.0%}."
+            "Empty segment, country or category selections match no customers. "
+            f"At-or-above threshold uses score ≥ {bundle.churn_decision.threshold:.3f}; "
+            f"below uses score < {bundle.churn_decision.threshold:.3f}, on the "
+            f"{bundle.churn_decision.score_label}. "
+            f"{NOISE_SEGMENT_LABEL} is DBSCAN noise, not a business segment."
         )
     return filter_scored_customers(
         customers,
-        segment_labels=tuple(segments),
+        clusters=tuple(identity_clusters[option] for option in segments),
         countries=tuple(countries),
-        risk_bands=tuple(risks),
+        decision_categories=tuple(decisions),
         probability_range=(float(probability[0]), float(probability[1])),
         customer_id=search,
     )
 
 
 def _customer_detail(bundle: AnalysisBundle, customer: pd.Series) -> None:
+    is_noise = int(customer["cluster"]) == NOISE_CLUSTER
     st.subheader(f"Customer {customer['customer_id']}")
-    st.write(f"**Historical segment:** {customer['segment_label']}")
+    st.write(
+        "**Historical segment:** "
+        f"{segment_name(customer['segment_label'], customer['cluster'])}"
+    )
     st.caption(
-        f"Country: {customer['country']} · technical historical cluster ID: {customer['cluster']}"
+        f"Country: {customer['country']} · technical historical cluster ID: "
+        f"{customer['cluster']}{' (noise)' if is_noise else ''}"
     )
     metrics(
         (
-            ("Historical predicted inactivity", f"{customer['churn_probability']:.1%}"),
-            ("Risk band", str(customer["risk_band"])),
+            (
+                f"Historical {bundle.churn_decision.score_label}",
+                f"{customer['churn_probability']:.1%}",
+            ),
+            ("Decision category", str(customer["decision_category"])),
             ("Observed test outcome", "Inactive" if customer["actual_churn"] == 1 else "Active"),
         )
     )
@@ -103,8 +131,15 @@ def _customer_detail(bundle: AnalysisBundle, customer: pd.Series) -> None:
         "Recency is measured relative to the observation cutoff + one day. Order counts are "
         "distinct customer–invoice pairs. All numeric features are reused from the test snapshot."
     )
+    if is_noise:
+        st.info(
+            f"{NOISE_SEGMENT_LABEL}: DBSCAN did not place this historical test customer in a "
+            "genuine segment. The customer remains in scoring and this explorer, but no "
+            "segment-level profile, strategy or recommendation is inferred."
+        )
+        return
     profile = bundle.historical.profiles.summary.set_index("cluster").loc[customer["cluster"]]
-    insight = bundle.historical.insights.set_index("cluster").loc[customer["cluster"]]
+    insight = bundle.historical.insights.set_index("cluster", drop=False).loc[customer["cluster"]]
     with st.container(border=True):
         st.subheader("Historical segment · strategy and evidence")
         insight_details(insight, profile)
@@ -135,7 +170,7 @@ def render(bundle: AnalysisBundle) -> None:
     bounded = filtered.sort_values("churn_probability", ascending=False, kind="stable").head(100)
     show_table(bounded.loc[:, list(DISPLAY_COLUMNS)], height=420, limit=100)
     st.caption(
-        f"Showing {len(bounded):,} of {len(filtered):,} matches, highest predicted risk first. "
+        f"Showing {len(bounded):,} of {len(filtered):,} matches, highest score first. "
         "Customer selection is limited to these 100 rows; narrow the filters or search to "
         "inspect another customer. Actual/predicted churn: 0 = active, 1 = inactive."
     )
