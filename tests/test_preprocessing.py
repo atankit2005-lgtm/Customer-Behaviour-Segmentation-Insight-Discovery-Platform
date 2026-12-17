@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -7,8 +8,9 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
+from cbsi.config import DEFAULT_INDUSTRY_PROFILE, RETAIL_ROW_DISPOSITION
 from cbsi.data.schema import TRANSACTION_COLUMNS
-from cbsi.preprocessing.transactions import preprocess_transactions
+from cbsi.preprocessing.transactions import preprocess_transactions, split_transactions
 
 
 def _transaction(**overrides: Any) -> dict[str, Any]:
@@ -89,6 +91,125 @@ def test_exact_duplicate_is_removed() -> None:
     result = preprocess_transactions(_frame(row, row.copy()))
 
     assert len(result) == 1
+
+
+def test_preserve_all_duplicate_policy_keeps_exact_rows() -> None:
+    row = _transaction()
+    duplicate_policy = replace(
+        DEFAULT_INDUSTRY_PROFILE.duplicate_policy,
+        policy="preserve_all",
+        applied_at="preprocessing.split_transactions",
+    )
+    profile = replace(DEFAULT_INDUSTRY_PROFILE, duplicate_policy=duplicate_policy)
+
+    result = split_transactions(_frame(row, row.copy()), profile=profile)
+
+    assert len(result.purchases) == 2
+    assert result.report.duplicate_rows == 0
+
+
+def test_duplicate_policy_precedes_return_classification() -> None:
+    returned = _transaction(invoice_no="C536365", quantity=-2)
+    transactions = _frame(returned, returned.copy())
+    preserve_profile = replace(
+        DEFAULT_INDUSTRY_PROFILE,
+        duplicate_policy=replace(
+            DEFAULT_INDUSTRY_PROFILE.duplicate_policy,
+            policy="preserve_all",
+            applied_at="preprocessing.split_transactions",
+        ),
+    )
+
+    default = split_transactions(transactions)
+    preserved = split_transactions(transactions, profile=preserve_profile)
+
+    assert default.report.duplicate_rows == 1
+    assert default.report.return_rows == 1
+    assert len(default.returns) == 1
+    assert preserved.report.duplicate_rows == 0
+    assert preserved.report.return_rows == 2
+    assert len(preserved.returns) == 2
+
+
+def test_default_return_rules_store_return_quantities_as_magnitudes() -> None:
+    transactions = _frame(
+        _transaction(invoice_no="C536365", quantity=5),
+        _transaction(invoice_no="536366", quantity=-3),
+    )
+
+    result = split_transactions(transactions)
+
+    assert result.report.return_rows == 2
+    assert result.returns["quantity"].tolist() == [5, 3]
+    assert result.returns["unit_price"].tolist() == [2.55, 2.55]
+
+
+def test_custom_return_rules_control_prefix_and_quantity_storage() -> None:
+    return_rules = replace(
+        DEFAULT_INDUSTRY_PROFILE.return_rules,
+        cancellation_invoice_prefix="R",
+        negative_quantity_is_return=True,
+        stores_return_magnitude=False,
+        description="R-prefixed invoices and negative quantities are returns stored as-is.",
+    )
+    profile = replace(DEFAULT_INDUSTRY_PROFILE, return_rules=return_rules)
+    transactions = _frame(
+        _transaction(invoice_no="R536365", quantity=5),
+        _transaction(invoice_no="536366", quantity=-3),
+        _transaction(invoice_no="C536367", quantity=4),
+    )
+
+    result = split_transactions(transactions, profile=profile)
+
+    assert result.report.return_rows == 2
+    assert result.report.eligible_purchase_rows == 1
+    assert result.returns["invoice_no"].tolist() == ["R536365", "536366"]
+    assert result.returns["quantity"].tolist() == [5, -3]
+    assert result.purchases["invoice_no"].tolist() == ["C536367"]
+
+
+def test_unrecognized_negative_quantity_is_reported_as_invalid_quantity() -> None:
+    return_rules = replace(
+        DEFAULT_INDUSTRY_PROFILE.return_rules,
+        negative_quantity_is_return=False,
+        description="Negative quantities are not returns.",
+    )
+    profile = replace(DEFAULT_INDUSTRY_PROFILE, return_rules=return_rules)
+
+    result = split_transactions(
+        _frame(_transaction(invoice_no="536365", quantity=-3)),
+        profile=profile,
+    )
+
+    assert result.returns.empty
+    assert result.report.return_rows == 0
+    assert result.report.invalid_quantity_rows == 1
+    assert result.report.eligible_purchase_rows == 0
+
+
+def test_profile_taxonomy_must_match_report_fields_and_precedence() -> None:
+    taxonomy = replace(
+        RETAIL_ROW_DISPOSITION,
+        precedence=(
+            "missing_customer",
+            "duplicate",
+            *RETAIL_ROW_DISPOSITION.precedence[2:],
+        ),
+    )
+    profile = replace(DEFAULT_INDUSTRY_PROFILE, row_disposition=taxonomy)
+
+    with pytest.raises(ValueError, match="taxonomy is incompatible"):
+        split_transactions(_frame(_transaction()), profile=profile)
+
+
+def test_duplicate_source_must_align_with_analysis_rows() -> None:
+    transactions = _frame(_transaction())
+
+    with pytest.raises(ValueError, match="same number of rows"):
+        split_transactions(
+            transactions,
+            duplicate_source=_frame(),
+        )
 
 
 def test_distinct_rows_sharing_invoice_number_survive() -> None:

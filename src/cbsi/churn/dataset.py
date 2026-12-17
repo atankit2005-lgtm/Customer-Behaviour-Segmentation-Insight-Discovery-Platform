@@ -8,7 +8,7 @@ import pandas as pd
 
 from cbsi.data.schema import TRANSACTION_COLUMNS
 from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS, build_customer_features
-from cbsi.preprocessing.transactions import require_timezone_naive_dates
+from cbsi.preprocessing.transactions import CANCELLATION_PREFIX, require_timezone_naive_dates
 
 PREDICTION_WINDOW_DAYS: Final[int] = 90
 CHURN_TARGET_COLUMN: Final[str] = "churned"
@@ -19,7 +19,8 @@ CHURN_DATA_COLUMNS: Final[tuple[str, ...]] = (
     CHURN_TARGET_COLUMN,
 )
 TARGET_DEFINITION: Final[str] = (
-    "1 = no qualifying purchase in (observation_end, prediction_end]; "
+    "1 = no qualifying purchase after the observation cutoff up to and including the "
+    "prediction-window end (exclusive start, inclusive end); "
     "0 = at least one qualifying purchase in that window"
 )
 TARGET_CAVEAT: Final[str] = (
@@ -83,9 +84,19 @@ def build_temporal_churn_split(
     transactions: pd.DataFrame,
     *,
     prediction_window_days: int = PREDICTION_WINDOW_DAYS,
+    allow_exact_duplicates: bool = False,
+    cancellation_invoice_prefix: str = CANCELLATION_PREFIX,
 ) -> TemporalChurnSplit:
-    """Build consecutive train, validation, and final test snapshots."""
-    working = _validated_transactions(transactions)
+    """Build consecutive train, validation, and final test snapshots.
+
+    Exact duplicate transactions are rejected by default. Callers applying a
+    ``preserve_all`` duplicate policy may opt in to retaining them as separate rows.
+    """
+    working = _validated_transactions(
+        transactions,
+        allow_exact_duplicates=allow_exact_duplicates,
+        cancellation_invoice_prefix=cancellation_invoice_prefix,
+    )
     horizon = _validated_horizon(prediction_window_days)
     maximum_date = working["invoice_date"].max()
 
@@ -178,7 +189,12 @@ def _build_churn_dataset(
     )
 
 
-def _validated_transactions(transactions: pd.DataFrame) -> pd.DataFrame:
+def _validated_transactions(
+    transactions: pd.DataFrame,
+    *,
+    allow_exact_duplicates: bool = False,
+    cancellation_invoice_prefix: str = CANCELLATION_PREFIX,
+) -> pd.DataFrame:
     missing = [column for column in TRANSACTION_COLUMNS if column not in transactions.columns]
     if missing:
         raise ValueError(f"Transaction data is missing required column(s): {missing}")
@@ -194,9 +210,14 @@ def _validated_transactions(transactions: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("Stage 3 transactions must contain valid invoice dates")
     if working["customer_id"].isna().any():
         raise ValueError("Stage 3 transactions must not contain missing customer IDs")
-    if working.duplicated().any():
+    if not allow_exact_duplicates and working.duplicated().any():
         raise ValueError("Stage 3 transactions must not contain exact duplicates")
-    if working["invoice_no"].astype("string").str.startswith("C", na=False).any():
+    if (
+        working["invoice_no"]
+        .astype("string")
+        .str.startswith(cancellation_invoice_prefix, na=False)
+        .any()
+    ):
         raise ValueError("Stage 3 transactions must not contain cancellations")
     for column in ("quantity", "unit_price"):
         values = working[column]

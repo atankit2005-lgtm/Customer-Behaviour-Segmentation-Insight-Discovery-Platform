@@ -1,0 +1,9 @@
+column,dtype,missing_rows,missing_share
+invoice_no,object,0,0.0
+stock_code,object,0,0.0
+description,object,4382,0.0041054141437232225
+quantity,int64,0,0.0
+invoice_date,datetime64[us],0,0.0
+unit_price,float64,0,0.0
+customer_id,float64,243007,0.22766872999172733
+country,str,0,0.0

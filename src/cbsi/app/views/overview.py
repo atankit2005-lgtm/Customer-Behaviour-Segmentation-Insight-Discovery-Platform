@@ -8,8 +8,11 @@ from cbsi.app.views.shared import (
     bar_chart,
     full_history_caption,
     historical_caption,
+    industry_profile_caption,
+    label,
     metrics,
     priority_order,
+    scatter_chart,
     segment_name,
     segment_names,
     show_table,
@@ -100,26 +103,33 @@ def _eligibility(bundle: AnalysisBundle) -> None:
 
 
 def _segment_charts(bundle: AnalysisBundle) -> None:
-    summary = bundle.current.profiles.summary.assign(
-        segment_display=segment_names(bundle.current.profiles.summary)
-    )
+    summary = bundle.current.profiles.summary
+    chart_summary = summary.assign(segment_display=segment_names(summary))
     left, right = st.columns(2)
     with left:
-        bar_chart(summary, "segment_display", "customer_count", "Full history · segment size")
+        bar_chart(chart_summary, "segment_display", "customer_count", "Full history · segment size")
     with right:
         bar_chart(
-            summary,
+            chart_summary,
             "segment_display",
             "monetary_total",
             "Full history · monetary contribution",
         )
     st.subheader("Full history · customer share and monetary contribution")
-    st.scatter_chart(
-        summary,
-        x="customer_share",
-        y="monetary_total",
-        size="customer_count",
-        color="segment_display",
+    scatter = summary.assign(segment_display=segment_names(summary)).rename(
+        columns={
+            "customer_share": label("customer_share"),
+            "monetary_total": label("monetary_total"),
+            "customer_count": label("customer_count"),
+            "segment_display": label("segment_display"),
+        }
+    )
+    scatter_chart(
+        scatter,
+        x=label("customer_share"),
+        y=label("monetary_total"),
+        size=label("customer_count"),
+        color=label("segment_display"),
     )
     profiles = bundle.current.profiles
     st.caption(
@@ -204,6 +214,7 @@ def render(bundle: AnalysisBundle) -> None:
     st.title("Executive Overview")
     st.write("Understand the customer base, value concentration and historical retention signals.")
     full_history_caption(bundle)
+    industry_profile_caption(bundle)
     _headline_metrics(bundle)
     _eligibility(bundle)
     _segment_charts(bundle)

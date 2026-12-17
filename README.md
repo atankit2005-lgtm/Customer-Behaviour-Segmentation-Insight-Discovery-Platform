@@ -287,12 +287,15 @@ outcomes.
 
 ## Churn calibration, decision policy and robustness
 
-Churn means **no qualifying purchase in the 90 days after an observation cutoff**.
-A customer is labelled active when at least one eligible purchase falls in
-`(observation_end, observation_end + 90 days]`. A qualifying future purchase counts as
-activity even if it is later returned or cancelled: return rows are not reliably matched
-to their original purchase, so the target is a gross-purchase inactivity proxy, not a
-net-retained-revenue measure, and inactivity is not proof that a customer has left.
+Churn means **no eligible purchase during the 90-day prediction window that follows
+the observation cutoff**. A customer is labelled active when at least one eligible
+purchase falls in `(observation cutoff, prediction-window end]`, where the
+prediction-window end is the observation cutoff plus 90 days; the observation cutoff
+is exclusive and the prediction-window end is inclusive. A qualifying future purchase
+counts as activity even if it is later returned or cancelled: return rows are not
+reliably matched to their original purchase, so the target is a gross-purchase
+inactivity proxy, not a net-retained-revenue measure, and inactivity is not proof
+that a customer has left.
 
 The pipeline builds three consecutive, non-overlapping snapshots whose label windows are
 contiguous. The base churn estimator is fitted on the **training** snapshot only. Each
@@ -355,9 +358,12 @@ python -m mypy src/cbsi
 
 `pytest` and `ruff` are the passing quality gate, and `pip check` validates the
 installed dependency set. Static type checking is advisory: the command uses the
-strictness settings in `pyproject.toml` and currently reports unresolved
-third-party stub imports (pandas, scikit-learn) plus a small number of annotation
-errors, so mypy is not yet a passing gate.
+strictness settings in `pyproject.toml` and currently reports 44 errors, all of
+them `import-untyped` diagnostics for third-party packages (pandas, scikit-learn)
+that ship no typing information. There are zero project-owned typing errors, and
+no type stubs, blanket `Any` annotations, `# type: ignore` suppressions or
+configuration changes have been introduced, so mypy remains an advisory report
+rather than a passing gate.
 
 ### Real-workbook integration test (opt-in)
 

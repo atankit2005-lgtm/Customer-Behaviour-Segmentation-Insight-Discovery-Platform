@@ -1,0 +1,10 @@
+feature,importance,direction,rank
+active_days,0.3842512271497055,not_available,1
+recency_days,0.24192794137562737,not_available,2
+total_quantity,0.12856745711728446,not_available,3
+monetary,0.12177234283637496,not_available,4
+frequency,0.08766409677300015,not_available,5
+purchase_span_days,0.018588930192612436,not_available,6
+avg_order_value,0.008817123811239622,not_available,7
+unique_products,0.004379870208855182,not_available,8
+avg_items_per_invoice,0.00403101053530021,not_available,9

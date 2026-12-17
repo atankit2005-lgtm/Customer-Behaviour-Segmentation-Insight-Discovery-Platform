@@ -40,6 +40,11 @@ from cbsi.profiling import (
 
 def test_pipeline_preserves_backend_schemas(analysis_bundle: AnalysisBundle) -> None:
     bundle = analysis_bundle
+    assert bundle.canonical_line_identity is None
+    assert bundle.canonical_transaction_split is None
+    assert bundle.canonical_commerce is None
+    assert bundle.import_manifest is None
+    assert bundle.analysis_run is None
     for analysis in (bundle.current, bundle.historical):
         assert analysis.profiles.customers.columns.tolist() == list(PROFILED_CUSTOMER_COLUMNS)
         assert analysis.profiles.summary.columns.tolist() == list(SUMMARY_COLUMNS)
@@ -292,3 +297,118 @@ def test_filters_are_combined_inclusive_literal_and_nonmutating(
     assert_frame_equal(customers, original)
     with pytest.raises(ValueError, match="Probability range"):
         filter_scored_customers(customers, probability_range=(0.9, 0.1))
+
+
+def test_pipeline_rejects_mismatched_manifest_run_and_canonical_commerce(
+    app_transactions: pd.DataFrame,
+    app_config: AnalysisConfig,
+) -> None:
+    from cbsi.config import RETAIL_BASE_PROFILE
+    from cbsi.data.import_workflow import (
+        ColumnChoice,
+        build_import_preview,
+        inspect_source,
+        source_reference,
+        suggest_mappings,
+        validation_entries,
+    )
+    from cbsi.data.line_identity import build_canonical_line_identity_sidecar
+    from cbsi.data.provenance import create_analysis_run, create_import_manifest
+
+    csv_bytes = app_transactions.to_csv(index=False).encode("utf-8")
+    inspection = inspect_source(csv_bytes, "orders.csv")
+    suggestions, _ = suggest_mappings(inspection, selected_datasets=("orders.csv",))
+    choices = tuple(
+        ColumnChoice(item.source_column, item.target_field)
+        for item in suggestions
+        if item.target_field is not None
+    )
+    preview = build_import_preview(csv_bytes, inspection, ("orders.csv",), choices)
+    manifest = create_import_manifest(
+        source=source_reference(inspection),
+        dataset_selection=("orders.csv",),
+        source_columns=preview.source_columns,
+        mapping=preview.mapping,
+        parsing_config=preview.parsing_config,
+        validation_results=validation_entries(preview),
+        acknowledged_warnings=(),
+        cleaning_transformations=(),
+        row_accounting=preview.row_accounting,
+        row_diagnostics=preview.row_diagnostics,
+        canonical_schema_version=app_config.profile.canonical_schema_version,
+        industry_config_version=f"{app_config.profile.id}/{app_config.profile.version}",
+    )
+    assert preview.line_identity is not None
+    assert preview.canonical_commerce is not None
+
+    with pytest.raises(ValueError, match="confirmed import manifest profile"):
+        analyze_transactions(
+            preview.transactions,
+            config=replace(app_config, profile=RETAIL_BASE_PROFILE),
+            duplicate_source=preview.duplicate_source,
+            line_identity=preview.line_identity,
+            canonical_commerce=preview.canonical_commerce,
+            import_manifest=manifest,
+        )
+
+    other_identity = build_canonical_line_identity_sidecar("0" * 64, preview.transactions)
+    with pytest.raises(ValueError, match="does not match canonical line identity"):
+        analyze_transactions(
+            preview.transactions,
+            config=app_config,
+            duplicate_source=preview.duplicate_source,
+            line_identity=other_identity,
+            canonical_commerce=preview.canonical_commerce,
+            import_manifest=manifest,
+        )
+
+    wrong_run = create_analysis_run(
+        replace(manifest, import_id="other-import", identity_key="other-import"),
+        app_config,
+        status="running",
+    )
+    with pytest.raises(ValueError, match="must reference the confirmed import manifest"):
+        analyze_transactions(
+            preview.transactions,
+            config=app_config,
+            duplicate_source=preview.duplicate_source,
+            line_identity=preview.line_identity,
+            canonical_commerce=preview.canonical_commerce,
+            import_manifest=manifest,
+            analysis_run=wrong_run,
+        )
+
+    altered_transactions = preview.transactions.copy(deep=True)
+    altered_transactions.loc[0, "quantity"] = float(altered_transactions.loc[0, "quantity"]) + 1
+    with pytest.raises(ValueError, match="does not match the transaction rows"):
+        analyze_transactions(
+            altered_transactions,
+            config=app_config,
+            duplicate_source=preview.duplicate_source,
+            line_identity=preview.line_identity,
+            canonical_commerce=preview.canonical_commerce,
+            import_manifest=manifest,
+        )
+
+
+def test_run_analysis_legacy_path_skips_canonical_normalization(
+    app_transactions: pd.DataFrame,
+    app_config: AnalysisConfig,
+    tmp_path: Path,
+) -> None:
+    source = app_transactions.rename(
+        columns={value: key for key, value in SOURCE_TO_CANONICAL.items()}
+    )
+    workbook = tmp_path / "retail_legacy.xlsx"
+    midpoint = len(source) // 2
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        source.iloc[:midpoint].to_excel(writer, sheet_name="Year 2009-2010", index=False)
+        source.iloc[midpoint:].to_excel(writer, sheet_name="Year 2010-2011", index=False)
+
+    bundle = run_analysis(workbook, config=app_config)
+
+    assert bundle.canonical_commerce is None
+    assert bundle.canonical_line_identity is None
+    assert bundle.canonical_transaction_split is None
+    assert bundle.import_manifest is None
+    assert bundle.analysis_run is None

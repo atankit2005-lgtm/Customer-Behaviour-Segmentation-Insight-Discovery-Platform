@@ -1,0 +1,3 @@
+return_status,customer_count,share,return_rate_mean,monetary_mean
+No returned units,3367,0.5728138822728819,0.0,937.3594253044254
+Returned units > 0,2511,0.42718611772711806,0.050815555938335394,5662.570722023099

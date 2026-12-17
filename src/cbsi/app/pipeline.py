@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -7,7 +8,6 @@ import pandas as pd
 
 from cbsi.churn import (
     CHURN_TARGET_COLUMN,
-    PREDICTION_WINDOW_DAYS,
     THRESHOLD_POLICY,
     ChurnDataset,
     ChurnDecision,
@@ -45,10 +45,26 @@ from cbsi.clustering.selection import (
     select_best_clustering_result,
 )
 from cbsi.clustering.stability import DEFAULT_STABILITY_CONFIG, StabilityConfig
+from cbsi.config import DEFAULT_INDUSTRY_PROFILE, IndustryProfile
+from cbsi.data.canonical_commerce import (
+    CanonicalCommerceData,
+    normalize_commerce,
+    validate_canonical_commerce,
+)
 from cbsi.data.ingestion import load_workbook
+from cbsi.data.line_identity import (
+    CanonicalLineIdentitySidecar,
+    CanonicalLineIdentitySplit,
+)
+from cbsi.data.provenance import AnalysisRun, ImportManifest
+from cbsi.data.schema import TRANSACTION_COLUMNS
 from cbsi.eda import EdaBundle, build_eda_bundle
 from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS, build_customer_features
-from cbsi.preprocessing.transactions import DataQualityReport, split_transactions
+from cbsi.preprocessing.transactions import (
+    DataQualityReport,
+    TransactionSplit,
+    split_transactions,
+)
 from cbsi.profiling import (
     NOISE_CLUSTER,
     NOISE_SEGMENT_LABEL,
@@ -60,16 +76,35 @@ from cbsi.profiling import (
 
 @dataclass(frozen=True)
 class AnalysisConfig:
+    """Analysis parameters, including the industry profile used for ingestion.
+
+    ``prediction_window_days`` is the engine-level churn horizon used to build every
+    temporal snapshot. It is configured independently of ``profile``: the default is
+    seeded once from the default profile's ``target_definition.prediction_horizon_days``,
+    but a custom ``profile`` does not re-derive it. A caller supplying a profile whose
+    target horizon differs must set ``prediction_window_days`` explicitly so the declared
+    target and the computed labels stay aligned.
+    """
+
     k_values: tuple[int, ...] = K_VALUES
     dbscan_eps_values: tuple[float, ...] = DBSCAN_EPS_VALUES
     dbscan_min_samples_values: tuple[int, ...] = DBSCAN_MIN_SAMPLES_VALUES
     silhouette_sample_size: int | None = 2_000
     selection_criteria: SelectionCriteria = DEFAULT_SELECTION_CRITERIA
-    prediction_window_days: int = PREDICTION_WINDOW_DAYS
+    prediction_window_days: int = (
+        DEFAULT_INDUSTRY_PROFILE.target_definition.prediction_horizon_days
+    )
     stability: StabilityConfig = DEFAULT_STABILITY_CONFIG
+    profile: IndustryProfile = DEFAULT_INDUSTRY_PROFILE
 
 
 DEFAULT_ANALYSIS_CONFIG = AnalysisConfig()
+ProgressReporter = Callable[[str], None]
+
+
+def _report(progress: ProgressReporter | None, message: str) -> None:
+    if progress is not None:
+        progress(message)
 
 
 @dataclass(frozen=True)
@@ -116,18 +151,30 @@ class AnalysisBundle:
     customer_overlap: pd.DataFrame = field(repr=False, compare=False)
     temporal_summary: pd.DataFrame = field(repr=False, compare=False)
     eda: EdaBundle = field(repr=False, compare=False)
+    canonical_line_identity: CanonicalLineIdentitySplit | None = None
+    canonical_transaction_split: TransactionSplit | None = field(
+        default=None, repr=False, compare=False
+    )
+    canonical_commerce: CanonicalCommerceData | None = field(
+        default=None, repr=False, compare=False
+    )
+    import_manifest: ImportManifest | None = None
+    analysis_run: AnalysisRun | None = None
 
 
 def run_analysis(
     workbook_path: str | Path,
     *,
     config: AnalysisConfig = DEFAULT_ANALYSIS_CONFIG,
+    progress: ProgressReporter | None = None,
 ) -> AnalysisBundle:
-    loaded = load_workbook(workbook_path)
+    _report(progress, "Loading workbook (both sheets)…")
+    loaded = load_workbook(workbook_path, profile=config.profile)
     return analyze_transactions(
         loaded.transactions,
         config=config,
         source_sheet_summary=loaded.sheet_summary,
+        progress=progress,
     )
 
 
@@ -136,16 +183,96 @@ def analyze_transactions(
     *,
     config: AnalysisConfig = DEFAULT_ANALYSIS_CONFIG,
     source_sheet_summary: pd.DataFrame | None = None,
+    duplicate_source: pd.DataFrame | None = None,
+    line_identity: CanonicalLineIdentitySidecar | None = None,
+    external_line_ids: tuple[str | None, ...] | None = None,
+    canonical_commerce: CanonicalCommerceData | None = None,
+    import_manifest: ImportManifest | None = None,
+    analysis_run: AnalysisRun | None = None,
+    progress: ProgressReporter | None = None,
 ) -> AnalysisBundle:
-    prepared = split_transactions(transactions)
+    _report(progress, "Preparing transactions and customer features…")
+    if import_manifest is not None:
+        expected_profile_version = f"{config.profile.id}/{config.profile.version}"
+        if import_manifest.industry_config_version != expected_profile_version:
+            raise ValueError(
+                "Analysis profile does not match the confirmed import manifest profile."
+            )
+        if line_identity is not None and import_manifest.identity_key != line_identity.import_id:
+            raise ValueError(
+                "Import manifest identity does not match canonical line identity."
+            )
+        if (
+            canonical_commerce is not None
+            and import_manifest.identity_key != canonical_commerce.import_id
+        ):
+            raise ValueError(
+                "Import manifest identity does not match canonical commerce."
+            )
+    if (
+        analysis_run is not None
+        and import_manifest is not None
+        and analysis_run.import_id != import_manifest.import_id
+    ):
+        raise ValueError("Analysis run must reference the confirmed import manifest.")
+    if canonical_commerce is not None:
+        if line_identity is None or canonical_commerce.import_id != line_identity.import_id:
+            raise ValueError(
+                "Canonical commerce and line identity must reference the same import."
+            )
+        validate_canonical_commerce(
+            canonical_commerce,
+            expected_line_ids=line_identity.line_ids,
+        )
+        projection = transactions.loc[:, list(TRANSACTION_COLUMNS)].reset_index(drop=True)
+        if not canonical_commerce.engine_projection.reset_index(drop=True).equals(
+            projection
+        ):
+            raise ValueError(
+                "Canonical commerce does not match the transaction rows being analyzed."
+            )
+    elif line_identity is not None:
+        canonical_commerce = normalize_commerce(
+            line_identity.import_id,
+            transactions,
+            line_identity,
+            external_line_ids=external_line_ids,
+            profile=config.profile,
+            duplicate_source=duplicate_source,
+        )
+    prepared = split_transactions(
+        transactions,
+        profile=config.profile,
+        duplicate_source=duplicate_source,
+        line_identity=line_identity,
+        external_line_ids=external_line_ids,
+        identity_source=(
+            canonical_commerce.canonical_source
+            if canonical_commerce is not None
+            else None
+        ),
+    )
+    if canonical_commerce is not None:
+        _validate_canonical_split_reconciliation(canonical_commerce, prepared)
     eligible = prepared.purchases
     split = build_temporal_churn_split(
-        eligible, prediction_window_days=config.prediction_window_days
+        eligible,
+        prediction_window_days=config.prediction_window_days,
+        allow_exact_duplicates=(
+            config.profile.duplicate_policy.policy == "preserve_all"
+            or duplicate_source is not None
+        ),
+        cancellation_invoice_prefix=config.profile.return_rules.cancellation_invoice_prefix,
     )
     current_features = build_customer_features(eligible, returns=prepared.returns)
     historical_features = build_observation_features(eligible, split.test, prepared.returns)
+    _report(
+        progress,
+        "Comparing segmentation algorithms across K-Means, Agglomerative and DBSCAN…",
+    )
     current = _analyze_segments(current_features, config)
     historical = _analyze_segments(historical_features, config)
+    _report(progress, "Training and validating churn models…")
     churn_selection = select_best_churn_model(
         evaluate_churn_models(split.train, split.validation)
     )
@@ -223,6 +350,7 @@ def analyze_transactions(
             )
         ]
     )
+    _report(progress, "Computing exploratory aggregates…")
     eda = build_eda_bundle(
         transactions,
         prepared,
@@ -246,7 +374,52 @@ def analyze_transactions(
         customer_overlap=customer_overlap,
         temporal_summary=temporal_summary,
         eda=eda,
+        canonical_line_identity=prepared.line_identity,
+        canonical_transaction_split=(
+            prepared if prepared.line_identity is not None else None
+        ),
+        canonical_commerce=canonical_commerce,
+        import_manifest=import_manifest,
+        analysis_run=analysis_run,
     )
+
+
+def _validate_canonical_split_reconciliation(
+    canonical_commerce: CanonicalCommerceData,
+    prepared: TransactionSplit,
+) -> None:
+    counts = canonical_commerce.line_dispositions["analytical_disposition"].value_counts().to_dict()
+    expected = {
+        "duplicate": prepared.report.duplicate_rows,
+        "missing_customer": prepared.report.missing_customer_rows,
+        "return": prepared.report.return_rows,
+        "invalid_date": prepared.report.invalid_date_rows,
+        "invalid_quantity": prepared.report.invalid_quantity_rows,
+        "invalid_price": prepared.report.invalid_price_rows,
+        "eligible": prepared.report.eligible_purchase_rows,
+    }
+    for bucket, expected_count in expected.items():
+        actual_count = int(counts.get(bucket, 0))
+        if actual_count != expected_count:
+            raise ValueError(
+                "Canonical line dispositions do not reconcile with the transaction split "
+                f"for {bucket!r}: expected {expected_count}, found {actual_count}."
+            )
+    if prepared.line_identity is not None:
+        retained_ids = set(canonical_commerce.transaction_lines["line_id"])
+        excluded_ids = set(canonical_commerce.excluded_lines["line_id"])
+        purchase_ids = set(prepared.line_identity.purchases.line_ids)
+        return_ids = set(prepared.line_identity.returns.line_ids)
+        if not purchase_ids.issubset(retained_ids):
+            raise ValueError(
+                "Split purchase line identities must be retained in canonical "
+                "transaction lines."
+            )
+        if not return_ids.issubset(retained_ids | excluded_ids):
+            raise ValueError(
+                "Split return line identities must be accounted for in canonical "
+                "commerce relations."
+            )
 
 
 def distinct_invoice_count(eligible: pd.DataFrame, features: pd.DataFrame) -> int:

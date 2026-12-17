@@ -1,0 +1,8 @@
+check,scope,rows
+Input rows with a missing description,Input rows,4382
+Eligible purchase rows with quantity ≤ 0,Eligible purchases,0
+Eligible purchase rows with unit price ≤ 0,Eligible purchases,0
+Eligible purchase rows with a missing customer ID,Eligible purchases,0
+Exact duplicate rows within eligible purchases,Eligible purchases,0
+Usable return records with a non-finite quantity,Usable returns,0
+Usable return records with an invalid invoice date,Usable returns,0

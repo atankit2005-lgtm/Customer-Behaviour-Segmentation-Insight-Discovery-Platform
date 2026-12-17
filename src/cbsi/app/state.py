@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextvars
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -9,6 +11,11 @@ if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
 
 SourceFingerprint = tuple[str, int, int]
+# The active progress sink is carried out-of-band so it never enters the cache
+# key; a Streamlit status object is not hashable and is not part of the result.
+progress_reporter: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "cbsi_analysis_progress", default=None
+)
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_WORKBOOK = PROJECT_ROOT / "data" / "raw" / "online_retail_II.xlsx"
 EXPLORER_KEYS = (
@@ -27,6 +34,10 @@ def initialize_state() -> None:
     st.session_state.setdefault("analysis_bundle", None)
     st.session_state.setdefault("analysis_fingerprint", None)
     st.session_state.setdefault("analysis_error", None)
+    st.session_state.setdefault("stage12_import_history", [])
+    st.session_state.setdefault("stage12_line_identity_history", [])
+    st.session_state.setdefault("stage12_import_attempts", [])
+    st.session_state.setdefault("stage12_analysis_runs", [])
 
 
 def source_fingerprint(workbook_path: str) -> SourceFingerprint:
@@ -53,7 +64,8 @@ def cached_analysis(path: str, size: int, mtime_ns: int) -> AnalysisBundle:
     fingerprint = (path, size, mtime_ns)
     if source_fingerprint(path) != fingerprint:
         raise ValueError("The workbook changed before analysis. Submit it again.")
-    bundle = run_analysis(path)
+    reporter = progress_reporter.get()
+    bundle = run_analysis(path, progress=reporter) if reporter is not None else run_analysis(path)
     if source_fingerprint(path) != fingerprint:
         raise ValueError("The workbook changed during analysis. Submit it again.")
     return bundle

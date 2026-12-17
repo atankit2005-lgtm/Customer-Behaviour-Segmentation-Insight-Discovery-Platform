@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import io
 from typing import TYPE_CHECKING
 
-import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 
 from cbsi.app.views.shared import (
     full_history_caption,
     histogram,
+    horizontal_bar_chart,
     label,
     model_label,
     segment_names,
@@ -23,6 +24,7 @@ from cbsi.features.customer import CUSTOMER_FEATURE_COLUMNS, NUMERIC_FEATURE_COL
 
 if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
+    from cbsi.clustering.stability import ClusterStabilityResult
 
 STABILITY_DISPLAY_COLUMNS = (
     "model",
@@ -48,8 +50,9 @@ STABILITY_DISPLAY_COLUMNS = (
 )
 
 
-def _heatmap(values: pd.DataFrame, statistic: str) -> None:
-    st.subheader(f"Behavioral heatmap · {statistic}")
+def _render_heatmap_png(values: pd.DataFrame, statistic: str) -> bytes:
+    import matplotlib.pyplot as plt
+
     figure, axis = plt.subplots(
         figsize=(max(7, len(values.columns) * 1.8), max(3.5, len(values) * 0.7))
     )
@@ -72,9 +75,23 @@ def _heatmap(values: pd.DataFrame, statistic: str) -> None:
                 )
         figure.colorbar(image, ax=axis, shrink=0.75, label=statistic)
         figure.tight_layout()
-        st.pyplot(figure)
+        buffer = io.BytesIO()
+        # Match st.pyplot's defaults so the rendered image is byte-identical.
+        figure.savefig(buffer, bbox_inches="tight", dpi=200, format="png")
+        return buffer.getvalue()
     finally:
         plt.close(figure)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _heatmap_png(values: pd.DataFrame, statistic: str) -> bytes:
+    """Render one heatmap once; identical inputs reuse the cached PNG bytes."""
+    return _render_heatmap_png(values, statistic)
+
+
+def _heatmap(values: pd.DataFrame, statistic: str) -> None:
+    st.subheader(f"Behavioral heatmap · {statistic}")
+    st.image(_heatmap_png(values, statistic), width="stretch", output_format="PNG")
 
 
 def _behavior_comparison(bundle: AnalysisBundle) -> None:
@@ -112,12 +129,12 @@ def _behavior_comparison(bundle: AnalysisBundle) -> None:
     chart = values.reset_index().melt(
         id_vars="segment_display", var_name="Feature", value_name="Value"
     )
-    st.bar_chart(
+    chart = chart.rename(columns={"segment_display": label("segment_display")})
+    horizontal_bar_chart(
         chart,
-        x="segment_display",
-        y="Value",
+        label("segment_display"),
+        "Value",
         color="Feature",
-        horizontal=True,
         stack=False,
     )
     _heatmap(values, statistic)
@@ -154,14 +171,16 @@ def _stability_section(bundle: AnalysisBundle) -> None:
     if st.button("Run stability analysis", key="run_stability"):
         if st.session_state.get("stability_key") != key:
             with st.spinner("Refitting clustering preprocessing and models on subsamples…"):
-                results = evaluate_selection_stability(
+                computed: tuple[ClusterStabilityResult, ...] = evaluate_selection_stability(
                     bundle.current.profiles.customers.loc[:, list(CUSTOMER_FEATURE_COLUMNS)],
                     bundle.current.selection,
                     config,
                 )
-            st.session_state["stability_results"] = results
+            st.session_state["stability_results"] = computed
             st.session_state["stability_key"] = key
-    results = st.session_state.get("stability_results")
+    results: tuple[ClusterStabilityResult, ...] | None = st.session_state.get(
+        "stability_results"
+    )
     if results is None or st.session_state.get("stability_key") != key:
         st.info(
             "Stability analysis has not been run for this analysis. Select Run stability "

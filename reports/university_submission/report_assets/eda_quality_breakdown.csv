@@ -1,0 +1,10 @@
+category,level,parent,rows,share
+Duplicate rows,Top-level,Input rows,34335,0.032167821685243465
+Missing customer identifiers,Top-level,Input rows,235151,0.22030858998417607
+Return/cancellation rows,Top-level,Input rows,18390,0.017229248311974
+Invalid invoice dates,Top-level,Input rows,0,0.0
+Invalid quantities,Top-level,Input rows,0,0.0
+Invalid prices,Top-level,Input rows,70,6.558169558663295e-05
+Eligible purchase rows,Top-level,Input rows,779425,0.7302287583230198
+Usable return records,Nested · returns,Return/cancellation rows,18390,1.0
+Unusable return records,Nested · returns,Return/cancellation rows,0,0.0

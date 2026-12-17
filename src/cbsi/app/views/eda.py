@@ -319,6 +319,11 @@ def _product_analysis(bundle: AnalysisBundle) -> None:
     chart = by_revenue.loc[:, ["stock_code", "revenue"]].rename(
         columns={"stock_code": "Stock code", "revenue": "Revenue (workbook units)"}
     )
+    # Stock codes mix integers and strings such as "85123A"; stringify the category so
+    # Arrow serializes cleanly instead of retrying a failed conversion on every render.
+    chart["Stock code"] = chart["Stock code"].map(
+        lambda value: value if isinstance(value, str) or pd.isna(value) else str(value)
+    )
     st.bar_chart(
         chart,
         x="Stock code",

@@ -1,0 +1,3 @@
+customer_type,customer_count,share,average_orders,monetary_mean
+One-time customers,1623,0.27611432460020413,1.0,345.20798644485524
+Repeat customers,4255,0.7238856753997959,8.306933019976498,3951.7113292596946

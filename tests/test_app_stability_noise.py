@@ -61,7 +61,7 @@ def noise_dashboard(
 def test_noise_is_reported_and_reconciled_on_existing_pages(noise_dashboard: AppTest) -> None:
     app = noise_dashboard
     bundle = app.session_state["analysis_bundle"]
-    assert len(app.radio(key="page").options) == 6
+    assert len(app.radio(key="page").options) == 8
     noise = bundle.current.profiles.noise_count
 
     app.radio(key="page").set_value("Customer Segmentation").run(timeout=30)
@@ -75,7 +75,7 @@ def test_noise_is_reported_and_reconciled_on_existing_pages(noise_dashboard: App
     assert "noise customers divided by the total customers in that resample" in captions
     assert "non-noise cluster divided by the total customers in that resample" in captions
 
-    app.radio(key="page").set_value("Churn Analysis").run(timeout=30)
+    app.radio(key="page").set_value("Churn Intelligence").run(timeout=30)
     assert not app.exception
     churn_infos = " ".join(message.value for message in app.info)
     historical_noise = bundle.historical.profiles.noise_count
@@ -85,7 +85,7 @@ def test_noise_is_reported_and_reconciled_on_existing_pages(noise_dashboard: App
         "Normal segment rows exclude DBSCAN noise" in caption.value for caption in app.caption
     )
 
-    app.radio(key="page").set_value("Executive Overview").run(timeout=30)
+    app.radio(key="page").set_value("Intelligence Overview").run(timeout=30)
     assert not app.exception
     overview_text = " ".join(
         [message.value for message in app.info]
@@ -106,7 +106,7 @@ def test_explorer_can_inspect_noise_without_a_strategy(noise_dashboard: AppTest)
     )
     assert noise_ids
 
-    app.radio(key="page").set_value("Customer Explorer").run(timeout=30)
+    app.radio(key="page").set_value("Customer Intelligence Explorer").run(timeout=30)
     noise_option = next(
         option
         for option in app.multiselect(key="explorer_segments").options
@@ -170,7 +170,7 @@ def test_stability_is_explicit_on_demand_and_cached(noise_dashboard: AppTest) ->
         == dbscan.successful_repetitions
     )
 
-    app.radio(key="page").set_value("Executive Overview").run(timeout=30)
+    app.radio(key="page").set_value("Intelligence Overview").run(timeout=30)
     app.radio(key="page").set_value("Customer Segmentation").run(timeout=30)
     assert app.session_state["stability_results"] is results
     assert not app.exception

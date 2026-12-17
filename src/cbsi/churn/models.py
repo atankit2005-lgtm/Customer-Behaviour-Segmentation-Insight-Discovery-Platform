@@ -275,18 +275,26 @@ def select_churn_threshold(
     if candidates.size == 0:
         return float(default)
 
+    # Confusion-matrix counts for every candidate in one pass. ``prediction == score >=
+    # threshold`` means the predicted-positive and true-positive counts are monotone in the
+    # threshold, so they follow from cumulative counts over the sorted scores instead of
+    # recounting (and re-scoring) the full snapshot for each of the ~thousands of candidates.
+    order = np.argsort(scores, kind="stable")
+    sorted_scores = scores[order]
+    positive_scores = sorted_scores[labels[order] == 1]
+    total = scores.size
+    positives = int(positive_scores.size)
+    predicted_positive = total - np.searchsorted(sorted_scores, candidates, side="left")
+    true_positive = positives - np.searchsorted(positive_scores, candidates, side="left")
+    f1, precision = _threshold_metric_arrays(predicted_positive, true_positive, positives)
+
     best_threshold = float(default)
     best_key: tuple[float, float, float] | None = None
-    for threshold in candidates:
-        predictions = (scores >= threshold).astype(int)
-        key = (
-            float(f1_score(labels, predictions, zero_division=0)),
-            float(precision_score(labels, predictions, zero_division=0)),
-            float(threshold),
-        )
+    for index in range(candidates.size):
+        key = (float(f1[index]), float(precision[index]), float(candidates[index]))
         if best_key is None or key > best_key:
             best_key = key
-            best_threshold = float(threshold)
+            best_threshold = float(candidates[index])
     return best_threshold
 
 
@@ -354,6 +362,34 @@ def _dataset_tuple(
         if earlier.prediction_end > later.observation_end:
             raise ValueError("Training snapshot labels must not extend beyond later features")
     return tuple(ordered)
+
+
+def _threshold_metric_arrays(
+    predicted_positive: np.ndarray, true_positive: np.ndarray, positives: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-candidate F1 and precision from confusion-matrix counts.
+
+    Matches the binary-score definitions used elsewhere (``zero_division=0``): precision is
+    ``tp / (tp + fp)`` and F1 is ``2*tp / (2*tp + fn + fp)`` evaluated as float64 division of
+    integer counts, so the values are bit-identical to scikit-learn's binary metrics while
+    avoiding a per-candidate metric call.
+    """
+    predicted_float = predicted_positive.astype(np.float64)
+    true_positive_float = true_positive.astype(np.float64)
+    precision = np.divide(
+        true_positive_float,
+        predicted_float,
+        out=np.zeros_like(predicted_float),
+        where=predicted_positive > 0,
+    )
+    f1_denominator = float(positives) + predicted_float
+    f1 = np.divide(
+        2.0 * true_positive_float,
+        f1_denominator,
+        out=np.zeros_like(true_positive_float),
+        where=f1_denominator > 0,
+    )
+    return f1, precision
 
 
 def validate_threshold(threshold: float) -> None:

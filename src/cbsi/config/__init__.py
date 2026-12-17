@@ -1,0 +1,103 @@
+"""Typed, versioned industry configuration for CustomerLens.
+
+This package holds the behaviour-preserving extraction of the existing Online Retail II
+configuration into immutable Python dataclasses. It introduces no new dependencies and does
+not, by itself, change any analytical result: the retail profile transcribes the constants
+already used by the engine.
+"""
+
+from cbsi.config.ecommerce import (
+    ECOMMERCE_BASE_PROFILE,
+    ECOMMERCE_COLUMN_RECOGNITION,
+    ECOMMERCE_DUPLICATE_POLICY,
+    ECOMMERCE_TARGET_DEFINITION,
+    GENERIC_ECOMMERCE_PROFILE,
+)
+from cbsi.config.profile import (
+    ClusteringSpec,
+    ColumnRecognitionSpec,
+    ColumnRename,
+    DuplicatePolicy,
+    FeatureDefinition,
+    FeatureSpec,
+    IndustryProfile,
+    InsightSpec,
+    KpiRegistryRef,
+    ReturnRuleSet,
+    RowDispositionBucket,
+    RowDispositionTaxonomy,
+    SelectionPolicy,
+    SourceAdapterSpec,
+    StabilityPolicy,
+)
+from cbsi.config.retail import (
+    DEFAULT_INDUSTRY_PROFILE,
+    ONLINE_RETAIL_II_PROFILE,
+    RETAIL_BASE_PROFILE,
+    RETAIL_CLUSTERING_SPEC,
+    RETAIL_COLUMN_RECOGNITION,
+    RETAIL_DUPLICATE_POLICY,
+    RETAIL_FEATURE_SPEC,
+    RETAIL_INSIGHT_SPEC,
+    RETAIL_KPI_REF,
+    RETAIL_RETURN_RULES,
+    RETAIL_ROW_DISPOSITION,
+    RETAIL_SELECTION_POLICY,
+    RETAIL_SOURCE_ADAPTER,
+    RETAIL_STABILITY_POLICY,
+    RETAIL_TARGET_DEFINITION,
+)
+from cbsi.config.target import (
+    CutoffRule,
+    DataSufficiency,
+    EvaluationRequirements,
+    HistoryRequirement,
+    LabelSpec,
+    ProvenanceRef,
+    TargetDefinition,
+)
+
+__all__ = (
+    "DEFAULT_INDUSTRY_PROFILE",
+    "ECOMMERCE_BASE_PROFILE",
+    "ECOMMERCE_COLUMN_RECOGNITION",
+    "ECOMMERCE_DUPLICATE_POLICY",
+    "ECOMMERCE_TARGET_DEFINITION",
+    "GENERIC_ECOMMERCE_PROFILE",
+    "ONLINE_RETAIL_II_PROFILE",
+    "RETAIL_BASE_PROFILE",
+    "RETAIL_CLUSTERING_SPEC",
+    "RETAIL_COLUMN_RECOGNITION",
+    "RETAIL_DUPLICATE_POLICY",
+    "RETAIL_FEATURE_SPEC",
+    "RETAIL_INSIGHT_SPEC",
+    "RETAIL_KPI_REF",
+    "RETAIL_RETURN_RULES",
+    "RETAIL_ROW_DISPOSITION",
+    "RETAIL_SELECTION_POLICY",
+    "RETAIL_SOURCE_ADAPTER",
+    "RETAIL_STABILITY_POLICY",
+    "RETAIL_TARGET_DEFINITION",
+    "ClusteringSpec",
+    "ColumnRecognitionSpec",
+    "ColumnRename",
+    "CutoffRule",
+    "DataSufficiency",
+    "DuplicatePolicy",
+    "EvaluationRequirements",
+    "FeatureDefinition",
+    "FeatureSpec",
+    "HistoryRequirement",
+    "IndustryProfile",
+    "InsightSpec",
+    "KpiRegistryRef",
+    "LabelSpec",
+    "ProvenanceRef",
+    "ReturnRuleSet",
+    "RowDispositionBucket",
+    "RowDispositionTaxonomy",
+    "SelectionPolicy",
+    "SourceAdapterSpec",
+    "StabilityPolicy",
+    "TargetDefinition",
+)

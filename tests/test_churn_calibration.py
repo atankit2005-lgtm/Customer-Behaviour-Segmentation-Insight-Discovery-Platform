@@ -321,10 +321,50 @@ def test_threshold_breaks_remaining_ties_on_the_higher_threshold(
 ) -> None:
     scores = np.array([0.2, 0.4, 0.6, 0.8])
     labels = np.array([1, 0, 1, 0])
-    monkeypatch.setattr(churn_models, "f1_score", lambda *args, **kwargs: 0.5)
-    monkeypatch.setattr(churn_models, "precision_score", lambda *args, **kwargs: 0.5)
+    # Force every candidate to the same F1 and precision so only the final tie-breaker
+    # (the higher threshold) decides. The metric seam is where the vectorized counts become
+    # (F1, precision); distinct candidates cannot genuinely tie on both real metrics, so the
+    # seam is stubbed to exercise that otherwise-unreachable branch.
+    monkeypatch.setattr(
+        churn_models,
+        "_threshold_metric_arrays",
+        lambda predicted, true_positive, positives: (
+            np.full(predicted.shape, 0.5, dtype=float),
+            np.full(predicted.shape, 0.5, dtype=float),
+        ),
+    )
 
     assert select_churn_threshold(scores, labels) == pytest.approx(0.8)
+
+
+def test_threshold_matches_brute_force_reference() -> None:
+    # The vectorized selector must agree bit-for-bit with a straightforward per-candidate
+    # loop built on scikit-learn's binary metrics, including tie-breaking.
+    from sklearn.metrics import f1_score as reference_f1
+    from sklearn.metrics import precision_score as reference_precision
+
+    def reference(scores: np.ndarray, labels: np.ndarray) -> float:
+        candidates = np.unique(scores[(scores > 0) & (scores < 1)])
+        best_threshold, best_key = 0.5, None
+        for threshold in candidates:
+            predictions = (scores >= threshold).astype(int)
+            key = (
+                float(reference_f1(labels, predictions, zero_division=0)),
+                float(reference_precision(labels, predictions, zero_division=0)),
+                float(threshold),
+            )
+            if best_key is None or key > best_key:
+                best_key, best_threshold = key, float(threshold)
+        return best_threshold
+
+    rng = np.random.default_rng(11)
+    for _ in range(60):
+        size = int(rng.integers(4, 40))
+        scores = rng.random(size)
+        labels = (rng.random(size) < rng.uniform(0.1, 0.9)).astype(int)
+        if labels.min() == labels.max():
+            continue
+        assert select_churn_threshold(scores, labels) == reference(scores, labels)
 
 
 def test_threshold_is_permutation_invariant() -> None:

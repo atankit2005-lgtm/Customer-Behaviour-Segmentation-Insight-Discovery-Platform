@@ -1,0 +1,11 @@
+area,metric,value,observation
+Coverage,Transaction rows,"1,067,371","1,067,371 transaction rows across 2 sheets span 01 Dec 2009 to 09 Dec 2011."
+Coverage,Anonymous row share,22.8%,"243,007 rows (22.8%) have no customer identifier and therefore cannot enter customer-level analysis."
+Data quality,Classified return rows,"18,390","18,390 rows (1.7% of input) are classified as returns or cancellations under the documented precedence."
+Data quality,Excluded row share,27.0%,"287,946 rows (27.0%) are excluded from eligible purchase and customer-level analysis."
+Customers,Repeat customer share,72.4%,"4,255 of 5,878 eligible customers (72.4%) purchased on more than one distinct invoice."
+Customers,Largest lifecycle stage,Dormant,"2,401 customers (40.8%) are in the Dormant lifecycle stage defined by tenure and recency thresholds."
+Customers,Top-decile monetary share,63.9%,The top 10% of eligible customers by monetary value (588 customers) account for 63.9% of total customer monetary value.
+Customers,Customers with returned units,42.7%,"2,511 eligible customers (42.7%) have returned units recorded before the analysis cutoff."
+Geography,Top country revenue share,82.8%,United Kingdom contributes 82.8% of eligible purchase revenue across 41 recorded countries.
+Products,Top-10 product revenue share,8.8%,"The 10 highest-revenue stock codes account for 8.8% of eligible purchase revenue across 4,631 distinct products."

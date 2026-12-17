@@ -9,6 +9,8 @@ from cbsi.app.views.shared import (
     bar_chart,
     histogram,
     historical_caption,
+    horizontal_bar_chart,
+    label,
     metrics,
     model_label,
     segment_count_labels,
@@ -80,7 +82,8 @@ def _calibration(bundle: AnalysisBundle) -> None:
             ("Score status", decision.score_label.capitalize()),
             ("Operating threshold", f"{decision.threshold:.3f}"),
             ("Calibration validation rows", f"{decision.calibrator.sample_count:,}"),
-        )
+        ),
+        wrap_title="Score status",
     )
     if decision.calibrated:
         st.caption(
@@ -203,16 +206,35 @@ def _model_validation(bundle: AnalysisBundle) -> None:
     )
 
 
+def feature_importance_display(importance: pd.DataFrame) -> pd.DataFrame:
+    return importance.assign(
+        feature=importance["feature"].map(label),
+        direction=importance["direction"].map(label),
+    ).rename(
+        columns={
+            "feature": label("feature"),
+            "importance": label("importance"),
+            "direction": label("direction"),
+        }
+    )
+
+
 def _feature_importance(bundle: AnalysisBundle) -> None:
     st.subheader("Model feature importance")
-    importance = bundle.feature_importance
-    st.bar_chart(importance, x="feature", y="importance", color="direction", horizontal=True)
-    show_table(importance, height=340)
+    display = feature_importance_display(bundle.feature_importance)
+    horizontal_bar_chart(
+        display,
+        label("feature"),
+        label("importance"),
+        color=label("direction"),
+    )
+    show_table(display, height=340)
     st.caption(
-        "Logistic regression shows absolute standardized coefficients with increases_risk / "
-        "decreases_risk direction. Tree models show native unsigned importance; not_available "
-        "means direction cannot be inferred. These associations are model-specific, not causal "
-        "drivers or estimates of the effect of changing customer behavior."
+        "Logistic regression shows absolute standardized coefficients with an "
+        "increases-inactivity-risk or decreases-inactivity-risk direction. Tree models show "
+        "native unsigned importance; 'direction not available' means direction cannot be "
+        "inferred. These associations are model-specific, not causal drivers or estimates of "
+        "the effect of changing customer behavior."
     )
 
 

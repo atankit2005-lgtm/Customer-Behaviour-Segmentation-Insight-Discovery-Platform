@@ -113,9 +113,108 @@ def test_initial_dashboard_explains_readiness_without_training() -> None:
     assert app.info
 
 
+def test_import_preview_warning_confirmation_and_rejection_flow(
+    analysis_bundle: AnalysisBundle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cbsi.app.pipeline as pipeline
+
+    content = (
+        b"Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country,Line ID\n"
+        b"001,A1,Product A,2,2021-01-01 10:00:00,1.50,0007,United Kingdom,1\n"
+        b"002,A2,Product B,1,2021-01-02 11:00:00,3.00,0008,France,1\n"
+    )
+    monkeypatch.setattr(pipeline, "analyze_transactions", lambda *args, **kwargs: analysis_bundle)
+    app = AppTest.from_file(str(APP_FILE)).run(timeout=30)
+    app.radio(key="page").set_value("Import & preview").run(timeout=30)
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("orders.csv", content, "text/csv")
+    ).run(timeout=30)
+
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    content_hash = app.session_state["stage12_import_inspection"].content_hash
+    app.selectbox(key=f"stage12_map_{content_hash[:8]}_8").select(
+        "External line ID (optional)"
+    )
+    next(button for button in app.button if button.label == "Validate and preview").click()
+    app.run(timeout=30)
+
+    confirm = app.button(key="stage12_confirm_import")
+    assert confirm.disabled
+    content_hash = app.session_state["stage12_import_preview"].inspection.content_hash
+    app.checkbox(key=f"stage12_ack_{content_hash[:12]}").set_value(True)
+    app.run(timeout=30)
+    app.button(key="stage12_confirm_import").click()
+    app.run(timeout=30)
+
+    assert not app.exception
+    assert app.session_state["stage12_analysis_runs"][-1].status == "ok"
+    assert app.session_state["analysis_bundle"] is analysis_bundle
+    lineage = app.session_state["stage12_line_identity_history"][-1]
+    assert lineage.import_id == app.session_state["stage12_import_history"][-1].import_id
+    assert len(lineage.line_ids) == 2
+    assert set(lineage.line_id_sources) == {"source_namespaced"}
+    assert lineage.external_line_ids == ("1", "1")
+    next(button for button in app.button if button.label == "Reject preview and start over").click()
+    app.run(timeout=30)
+    assert app.session_state["stage12_import_attempts"][-1].outcome == "rejected"
+
+
+def test_confirmed_analysis_failure_retains_manifest_and_records_failed_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cbsi.app.pipeline as pipeline
+
+    content = (
+        b"Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n"
+        b"001,A1,Product A,2,2021-01-01 10:00:00,1.50,0007,United Kingdom\n"
+        b"002,A2,Product B,1,2021-01-02 11:00:00,3.00,0008,France\n"
+    )
+
+    def fail_analysis(*args, **kwargs):
+        raise RuntimeError("synthetic analysis failure")
+
+    monkeypatch.setattr(pipeline, "analyze_transactions", fail_analysis)
+    app = AppTest.from_file(str(APP_FILE)).run(timeout=30)
+    app.radio(key="page").set_value("Import & preview").run(timeout=30)
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("orders.csv", content, "text/csv")
+    ).run(timeout=30)
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    next(button for button in app.button if button.label == "Validate and preview").click()
+    app.run(timeout=30)
+
+    preview = app.session_state["stage12_import_preview"]
+    app.checkbox(key=f"stage12_ack_{preview.inspection.content_hash[:12]}").set_value(True)
+    app.run(timeout=30)
+    app.button(key="stage12_confirm_import").click()
+    app.run(timeout=30)
+
+    assert app.session_state["stage12_import_history"]
+    assert app.session_state["stage12_line_identity_history"]
+    failed_run = app.session_state["stage12_analysis_runs"][-1]
+    assert failed_run.status == "error"
+    assert failed_run.error == "RuntimeError: synthetic analysis failure"
+    assert failed_run.import_id == app.session_state["stage12_import_history"][-1].import_id
+    assert any("Analysis failed" in message.value for message in app.error)
+
+
+def test_import_page_without_source_does_not_create_provenance() -> None:
+    app = AppTest.from_file(str(APP_FILE)).run(timeout=30)
+    app.radio(key="page").set_value("Import & preview").run(timeout=30)
+
+    assert not app.exception
+    assert not app.session_state["stage12_import_history"]
+    assert not app.session_state["stage12_line_identity_history"]
+    assert not app.session_state["stage12_analysis_runs"]
+    assert any("Select a CSV or Excel workbook" in message.value for message in app.info)
+
+
 def test_all_dashboard_pages_render_without_exceptions(dashboard: AppTest) -> None:
     navigation = dashboard.radio(key="page")
-    assert len(navigation.options) == 6
+    assert len(navigation.options) == 8
     for page in navigation.options:
         dashboard.radio(key="page").set_value(page).run(timeout=30)
         assert not dashboard.exception, page
@@ -124,7 +223,7 @@ def test_all_dashboard_pages_render_without_exceptions(dashboard: AppTest) -> No
 
 
 def test_eda_page_renders_every_section(dashboard: AppTest) -> None:
-    dashboard.radio(key="page").set_value("Exploratory Data Analysis").run(timeout=30)
+    dashboard.radio(key="page").set_value("Data Laboratory").run(timeout=30)
     assert not dashboard.exception
     assert not dashboard.error
     assert any(title.value == "Exploratory Data Analysis" for title in dashboard.title)
@@ -146,7 +245,7 @@ def test_eda_page_renders_every_section(dashboard: AppTest) -> None:
 def test_eda_return_rate_metrics_separate_customer_mean_from_portfolio(
     dashboard: AppTest,
 ) -> None:
-    dashboard.radio(key="page").set_value("Exploratory Data Analysis").run(timeout=30)
+    dashboard.radio(key="page").set_value("Data Laboratory").run(timeout=30)
     labelled = {metric.label: metric.value for metric in dashboard.metric}
     assert "Mean customer return rate" in labelled
     assert "Portfolio return rate" in labelled
@@ -206,7 +305,7 @@ def test_eda_page_renders_empty_states(
     app.text_input(key="dataset_path").set_value(str(workbook))
     next(button for button in app.button if button.label == "Run analysis").click()
     app.run(timeout=30)
-    app.radio(key="page").set_value("Exploratory Data Analysis").run(timeout=30)
+    app.radio(key="page").set_value("Data Laboratory").run(timeout=30)
 
     assert not app.exception
     assert not app.error
@@ -230,7 +329,7 @@ def test_ui_navigation_does_not_recompute_pipeline(
 
 
 def test_explorer_filters_search_and_customer_selection(dashboard: AppTest) -> None:
-    dashboard.radio(key="page").set_value("Customer Explorer").run(timeout=30)
+    dashboard.radio(key="page").set_value("Customer Intelligence Explorer").run(timeout=30)
     dashboard.text_input(key="explorer_search").set_value("U-000").run(timeout=30)
     assert dashboard.selectbox(key="selected_customer").options == ["U-000"]
     assert not dashboard.exception
@@ -246,7 +345,7 @@ def test_explorer_filters_search_and_customer_selection(dashboard: AppTest) -> N
 def test_churn_page_reports_calibration_threshold_and_two_categories(
     dashboard: AppTest,
 ) -> None:
-    dashboard.radio(key="page").set_value("Churn Analysis").run(timeout=30)
+    dashboard.radio(key="page").set_value("Churn Intelligence").run(timeout=30)
 
     assert not dashboard.exception
     assert not dashboard.error
@@ -263,7 +362,7 @@ def test_churn_page_reports_calibration_threshold_and_two_categories(
 
 
 def test_churn_page_states_validation_results_are_in_sample(dashboard: AppTest) -> None:
-    dashboard.radio(key="page").set_value("Churn Analysis").run(timeout=30)
+    dashboard.radio(key="page").set_value("Churn Intelligence").run(timeout=30)
 
     assert not dashboard.exception
     captions = " ".join(caption.value.lower() for caption in dashboard.caption)
@@ -321,7 +420,7 @@ def test_reliability_labels_follow_calibration_availability(
 def test_churn_page_reports_uncalibrated_fallback_without_probability_labels(
     uncalibrated_dashboard: AppTest,
 ) -> None:
-    uncalibrated_dashboard.radio(key="page").set_value("Churn Analysis").run(timeout=30)
+    uncalibrated_dashboard.radio(key="page").set_value("Churn Intelligence").run(timeout=30)
 
     assert not uncalibrated_dashboard.exception
     assert not uncalibrated_dashboard.error
@@ -332,10 +431,15 @@ def test_churn_page_reports_uncalibrated_fallback_without_probability_labels(
 
     labelled = {metric.label: metric.value for metric in uncalibrated_dashboard.metric}
     assert labelled["Calibration status"] == "Unavailable"
-    assert labelled["Score status"] == "Uncalibrated model score"
     assert 0.0 < float(labelled["Operating threshold"]) < 1.0
     assert "At-or-above threshold" in labelled
     assert "Below threshold" in labelled
+    # Score status is wrapped text, not a metric card, so the full value stays visible
+    # instead of being ellipsized in a narrow column.
+    assert "Score status" in [caption.value for caption in uncalibrated_dashboard.caption]
+    assert "Uncalibrated model score" in " ".join(
+        message.value for message in uncalibrated_dashboard.markdown
+    )
 
     subheaders = {element.value for element in uncalibrated_dashboard.subheader}
     assert "Uncalibrated score diagnostics · Brier score and reliability" in subheaders
@@ -529,7 +633,7 @@ def test_business_insights_page_exposes_identity_evidence_and_kpi_status(
 def test_churn_page_states_auto_scaled_rates_and_customer_counts(dashboard: AppTest) -> None:
     app = dashboard
     bundle = app.session_state["analysis_bundle"]
-    app.radio(key="page").set_value("Churn Analysis").run(timeout=30)
+    app.radio(key="page").set_value("Churn Intelligence").run(timeout=30)
 
     assert not app.exception
     captions = " ".join(caption.value for caption in app.caption)
@@ -618,7 +722,7 @@ def test_explorer_distinguishes_clusters_with_identical_labels(dashboard: AppTes
     app.session_state["analysis_bundle"] = replace(
         bundle, scored_customers=scored, historical=historical
     )
-    app.radio(key="page").set_value("Customer Explorer").run(timeout=30)
+    app.radio(key="page").set_value("Customer Intelligence Explorer").run(timeout=30)
 
     assert not app.exception
     options = app.multiselect(key="explorer_segments").options
@@ -648,7 +752,7 @@ def test_explorer_distinguishes_clusters_with_identical_labels(dashboard: AppTes
 
 def test_share_denominator_is_labeled_on_segmentation_and_overview(dashboard: AppTest) -> None:
     app = dashboard
-    for page in ("Customer Segmentation", "Executive Overview"):
+    for page in ("Customer Segmentation", "Intelligence Overview"):
         app.radio(key="page").set_value(page).run(timeout=30)
         assert not app.exception
         captions = " ".join(caption.value for caption in app.caption)
@@ -658,3 +762,113 @@ def test_share_denominator_is_labeled_on_segmentation_and_overview(dashboard: Ap
     captions = " ".join(caption.value for caption in app.caption)
     assert "Cluster IDs are the stable segment identity" in captions
     assert "descriptive labels are not unique" in captions
+
+
+def test_import_preview_renders_canonical_tables_and_records_failed_attempts(
+    app_transactions: pd.DataFrame,
+) -> None:
+    app = AppTest.from_file(str(APP_FILE)).run(timeout=30)
+    app.radio(key="page").set_value("Import & preview").run(timeout=30)
+
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("empty.csv", b"", "text/csv")
+    ).run(timeout=30)
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    assert app.session_state["stage12_import_attempts"][-1].outcome == "inspection_failed"
+    assert any("Source inspection failed" in message.value for message in app.error)
+
+    conflicting = (
+        b"Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n"
+        b"I-1,A1,Product A,2,2021-01-01 10:00:00,1.50,0007,UK\n"
+        b"I-1,A2,Product B,1,2021-01-01 10:00:00,2.50,0008,UK\n"
+    )
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("conflict.csv", conflicting, "text/csv")
+    ).run(timeout=30)
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    next(button for button in app.button if button.label == "Validate and preview").click()
+    app.run(timeout=30)
+    assert app.session_state["stage12_import_attempts"][-1].outcome == "validation_blocked"
+    assert any("multiple customer identities" in message.value for message in app.error)
+
+    source = pd.concat([app_transactions, app_transactions.iloc[[0]]], ignore_index=True)
+    source.loc[0, "country"] = " United Kingdom "
+    source.loc[len(source) - 1, "country"] = " United Kingdom "
+    csv_bytes = source.to_csv(index=False).encode("utf-8")
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("valid_import.csv", csv_bytes, "text/csv")
+    ).run(timeout=30)
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    content_hash = app.session_state["stage12_import_inspection"].content_hash
+    app.checkbox(key=f"stage12_trim_text_{content_hash[:8]}").set_value(True)
+    next(button for button in app.button if button.label == "Validate and preview").click()
+    app.run(timeout=30)
+
+    preview = app.session_state["stage12_import_preview"]
+    assert preview is not None
+    assert preview.trim_text is True
+    assert preview.canonical_commerce is not None
+    assert len(preview.canonical_commerce.excluded_lines) == 1
+    assert any("Normalized canonical commerce tables" in exp.label for exp in app.expander)
+
+    app.checkbox(key=f"stage12_ack_{content_hash[:12]}").set_value(True)
+    app.run(timeout=30)
+    app.button(key="stage12_confirm_import").click()
+    app.run(timeout=60)
+
+    assert not app.exception
+    bundle = app.session_state["analysis_bundle"]
+    assert bundle is not None
+    assert bundle.canonical_commerce is preview.canonical_commerce
+    assert bundle.import_manifest is not None
+    assert bundle.analysis_run is not None
+    assert bundle.analysis_run.status == "ok"
+    assert bundle.analysis_run.import_id == bundle.import_manifest.import_id
+    assert bundle.metadata.quality.duplicate_rows == 1
+
+
+def test_import_preview_uses_selected_profile_end_to_end(
+    app_transactions: pd.DataFrame,
+) -> None:
+    from cbsi.config import DEFAULT_INDUSTRY_PROFILE
+
+    custom_profile = replace(
+        DEFAULT_INDUSTRY_PROFILE,
+        id="retail.custom_preserve",
+        version="2.0.0",
+        duplicate_policy=replace(
+            DEFAULT_INDUSTRY_PROFILE.duplicate_policy,
+            policy="preserve_all",
+            applied_at="preprocessing.split_transactions",
+        ),
+    )
+    source = pd.concat([app_transactions, app_transactions.iloc[[0]]], ignore_index=True)
+    csv_bytes = source.to_csv(index=False).encode("utf-8")
+
+    app = AppTest.from_file(str(APP_FILE)).run(timeout=30)
+    app.session_state["stage12_import_profile"] = custom_profile
+    app.radio(key="page").set_value("Import & preview").run(timeout=30)
+    app.file_uploader(key="stage12_import_file").set_value(
+        ("preserve.csv", csv_bytes, "text/csv")
+    ).run(timeout=30)
+    next(button for button in app.button if button.label == "Inspect source").click()
+    app.run(timeout=30)
+    next(button for button in app.button if button.label == "Validate and preview").click()
+    app.run(timeout=30)
+
+    content_hash = app.session_state["stage12_import_preview"].inspection.content_hash
+    app.checkbox(key=f"stage12_ack_{content_hash[:12]}").set_value(True)
+    app.run(timeout=30)
+    app.button(key="stage12_confirm_import").click()
+    app.run(timeout=60)
+
+    assert not app.exception
+    bundle = app.session_state["analysis_bundle"]
+    assert bundle.config.profile == custom_profile
+    assert bundle.import_manifest is not None
+    assert bundle.import_manifest.industry_config_version == "retail.custom_preserve/2.0.0"
+    assert bundle.metadata.quality.duplicate_rows == 0
+    assert bundle.metadata.eligible_transaction_count == len(source)

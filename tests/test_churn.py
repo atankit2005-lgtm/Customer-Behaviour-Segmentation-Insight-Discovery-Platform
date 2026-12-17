@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 import pytest
-from pandas.testing import assert_frame_equal
+from pandas.testing import assert_frame_equal, assert_series_equal
 
 from cbsi.churn import (
     ABOVE_THRESHOLD_CATEGORY,
@@ -209,6 +209,69 @@ def test_temporal_split_has_three_ordered_non_overlapping_label_windows() -> Non
     assert set(split.train.data["churned"]) == {0, 1}
     assert set(split.validation.data["churned"]) == {0, 1}
     assert set(split.test.data["churned"]) == {0, 1}
+
+
+def test_temporal_split_rejects_exact_duplicates_by_default() -> None:
+    transactions = _split_transactions()
+    duplicated = pd.concat([transactions, transactions.iloc[[0]]], ignore_index=True)
+
+    with pytest.raises(ValueError, match="must not contain exact duplicates"):
+        build_temporal_churn_split(duplicated)
+
+
+def test_temporal_split_preserves_exact_duplicates_when_enabled() -> None:
+    transactions = pd.concat(
+        [
+            _split_transactions(),
+            pd.DataFrame(
+                [_transaction("A-boundary", "A", "2021-10-02", quantity=2)],
+                columns=TRANSACTION_COLUMNS,
+            ),
+        ],
+        ignore_index=True,
+    )
+    duplicated = pd.concat([transactions, transactions.iloc[[-1]]], ignore_index=True)
+
+    single = build_temporal_churn_split(transactions)
+    preserved = build_temporal_churn_split(duplicated, allow_exact_duplicates=True)
+    repeated = build_temporal_churn_split(duplicated, allow_exact_duplicates=True)
+
+    assert preserved.test.observation_end == pd.Timestamp("2021-10-02")
+    assert (
+        preserved.test.observation_transaction_count
+        == single.test.observation_transaction_count + 1
+    )
+    assert (
+        preserved.validation.prediction_transaction_count
+        == single.validation.prediction_transaction_count + 1
+    )
+    assert preserved.test.prediction_transaction_count == single.test.prediction_transaction_count
+    preserved_test = preserved.test.data.set_index("customer_id")
+    single_test = single.test.data.set_index("customer_id")
+    assert preserved_test.loc["A", "frequency"] == single_test.loc["A", "frequency"]
+    assert preserved_test.loc["A", "total_quantity"] == single_test.loc["A", "total_quantity"] + 2
+    assert preserved_test.loc["A", "monetary"] == single_test.loc["A", "monetary"] + 20
+    for actual, repeated_dataset in zip(
+        (preserved.train, preserved.validation, preserved.test),
+        (repeated.train, repeated.validation, repeated.test),
+        strict=True,
+    ):
+        assert_frame_equal(actual.data, repeated_dataset.data)
+    for actual, baseline in zip(
+        (preserved.train, preserved.validation, preserved.test),
+        (single.train, single.validation, single.test),
+        strict=True,
+    ):
+        assert_series_equal(actual.data["churned"], baseline.data["churned"])
+
+
+def test_allowing_exact_duplicates_does_not_skip_other_input_validation() -> None:
+    transactions = _split_transactions()
+    transactions.loc[0, "unit_price"] = 0
+    duplicated = pd.concat([transactions, transactions.iloc[[0]]], ignore_index=True)
+
+    with pytest.raises(ValueError, match="positive finite unit_price"):
+        build_temporal_churn_split(duplicated, allow_exact_duplicates=True)
 
 
 def test_transaction_input_is_not_mutated() -> None:

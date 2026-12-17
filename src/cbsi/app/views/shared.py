@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import io
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from copy import deepcopy
+from html import escape
 from typing import TYPE_CHECKING
 
-import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from pandas.api.types import is_float_dtype, is_integer_dtype
 
+from cbsi.app import theme
 from cbsi.features.customer import NUMERIC_FEATURE_COLUMNS
 from cbsi.profiling.insights import PRIORITIES
 from cbsi.profiling.kpis import kpi_display_name, kpi_status_label
@@ -16,7 +20,7 @@ if TYPE_CHECKING:
     from cbsi.app.pipeline import AnalysisBundle
     from cbsi.clustering.selection import ClusteringSelection
 
-ACCENT = "#2563EB"
+ACCENT = theme.ACCENT
 FEATURE_LABELS = {
     "recency_days": "Recency (days)",
     "frequency": "Orders",
@@ -51,6 +55,20 @@ FEATURE_LABELS = {
     "segment_display": "Segment (cluster)",
     "customer_count": "Customers",
     "customer_share": "Share of assigned customers",
+    "explorer_segments": "Segments",
+    "explorer_countries": "Countries",
+    "explorer_decision_categories": "Decision categories",
+    "explorer_probability": "Inactivity score at or above",
+    "explorer_search": "Search",
+    "monetary_total": "Monetary value",
+    "observation_end": "Observation cutoff",
+    "prediction_end": "Prediction-window end",
+    "feature": "Feature",
+    "importance": "Importance",
+    "direction": "Direction",
+    "increases_risk": "Increases inactivity risk",
+    "decreases_risk": "Decreases inactivity risk",
+    "not_available": "Direction not available",
     "status": "Measurement status",
 }
 
@@ -97,6 +115,13 @@ def segment_count_labels(frame: pd.DataFrame) -> list[str]:
     ]
 
 
+def customer_id_text(value: object) -> str:
+    """Render an identifier as text without adding a spurious '.0' to integers."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def kpi_label(key: str) -> str:
     return f"{kpi_display_name(key)} — {kpi_status_label(key)}"
 
@@ -110,6 +135,15 @@ def full_history_caption(bundle: AnalysisBundle) -> None:
     )
 
 
+def industry_profile_caption(bundle: AnalysisBundle) -> None:
+    """Render a one-line caption identifying the active industry profile."""
+    profile = bundle.config.profile
+    st.caption(
+        f"Industry profile: {profile.display_name} · "
+        f"duplicate policy: {profile.duplicate_policy.policy}"
+    )
+
+
 def historical_caption(bundle: AnalysisBundle) -> None:
     test = bundle.churn_split.test
     st.caption(
@@ -119,14 +153,22 @@ def historical_caption(bundle: AnalysisBundle) -> None:
     )
 
 
-def metrics(items: Sequence[tuple[str, str]], columns: int = 3) -> None:
+def metrics(
+    items: Sequence[tuple[str, str]], columns: int = 3, *, wrap_title: str | None = None
+) -> None:
     for offset in range(0, len(items), columns):
         for column, (title, value) in zip(
             st.columns(columns), items[offset : offset + columns], strict=False
         ):
             with column:
                 with st.container(border=True):
-                    st.metric(title, value)
+                    if title == wrap_title:
+                        # st.metric ellipsizes long values in a narrow column; render
+                        # this wrapped text instead so the full value stays readable.
+                        st.caption(title)
+                        st.markdown(f"**{value}**")
+                    else:
+                        st.metric(title, value)
 
 
 def readable_value(value: object) -> object:
@@ -178,6 +220,25 @@ def column_format(name: str, values: pd.Series) -> str | None:
     return None
 
 
+def _arrow_safe_column(values: pd.Series) -> pd.Series:
+    """Stringify mixed-type object columns so Arrow never retries a failed conversion.
+
+    Streamlit's Arrow fallback already stringifies such columns (for example a
+    stock-code column mixing integers and ``"85123A"``); doing it here keeps the
+    rendered values identical while removing the per-rerun exception and auto-fix.
+    """
+    if values.dtype != object:
+        return values
+    non_null = values.dropna()
+    if non_null.empty or non_null.map(lambda value: isinstance(value, str)).all():
+        return values
+
+    def stringify(value: object) -> object:
+        return value if isinstance(value, str) or pd.isna(value) else str(value)
+
+    return values.map(stringify)
+
+
 def show_table(
     frame: pd.DataFrame,
     *,
@@ -191,15 +252,9 @@ def show_table(
     display = frame.head(limit).copy(deep=True)
     for name in display.columns:
         if name == "customer_id":
-            display[name] = display[name].map(
-                lambda value: (
-                    str(int(value))
-                    if isinstance(value, float) and value.is_integer()
-                    else str(value)
-                )
-            )
+            display[name] = display[name].map(customer_id_text)
         elif display[name].dtype == object:
-            display[name] = display[name].map(readable_value)
+            display[name] = _arrow_safe_column(display[name].map(readable_value))
     formats = {}
     for name in display.columns:
         spec = column_format(name, display[name])
@@ -217,14 +272,139 @@ def show_table(
         st.caption(f"Showing the first {limit:,} of {len(frame):,} records.")
 
 
-def bar_chart(frame: pd.DataFrame, category: str, value: str, title: str) -> None:
-    st.subheader(title)
+def _horizontal_bar_spec(
+    category: str,
+    value: str,
+    *,
+    color: str | None,
+    stack: bool,
+) -> dict[str, object]:
+    encoding: dict[str, object] = {
+        "y": {"field": category, "type": "nominal", "title": category},
+        "x": {"field": value, "type": "quantitative", "title": value},
+    }
+    if color is None:
+        encoding["color"] = {"value": ACCENT}
+    else:
+        encoding["color"] = {"field": color, "type": "nominal", "title": color}
+        if not stack:
+            encoding["yOffset"] = {"field": color, "type": "nominal"}
+    return {
+        "config": deepcopy(theme.VEGA_CONFIG),
+        "mark": "bar",
+        "encoding": encoding,
+    }
+
+
+def horizontal_bar_chart(
+    frame: pd.DataFrame,
+    category: str,
+    value: str,
+    *,
+    color: str | None = None,
+    stack: bool = True,
+) -> None:
     if frame.empty:
         st.info("No chart data available.")
         return
-    chart = frame.loc[:, [category, value]].rename(columns={category: label(category)})
-    chart = chart.rename(columns={value: label(value)})
-    st.bar_chart(chart, x=label(category), y=label(value), color=ACCENT, horizontal=True)
+    columns = [category, value, *([color] if color is not None else [])]
+    display = frame.loc[:, columns].rename(
+        columns={column: label(column) for column in columns}
+    )
+    st.vega_lite_chart(
+        display,
+        _horizontal_bar_spec(
+            label(category),
+            label(value),
+            color=label(color) if color is not None else None,
+            stack=stack,
+        ),
+    )
+
+
+def bar_chart(
+    frame: pd.DataFrame,
+    category: str,
+    value: str,
+    title: str,
+    *,
+    color: str | None = None,
+    stack: bool = True,
+) -> None:
+    st.subheader(title)
+    horizontal_bar_chart(frame, category, value, color=color, stack=stack)
+
+
+def scatter_chart(
+    frame: pd.DataFrame,
+    *,
+    x: str,
+    y: str,
+    size: str,
+    color: str,
+) -> None:
+    if frame.empty:
+        st.info("No chart data available.")
+        return
+    encoding: dict[str, object] = {
+        "x": {"field": x, "type": "quantitative", "title": x},
+        "y": {"field": y, "type": "quantitative", "title": y},
+        "size": {
+            "field": size,
+            "type": "quantitative",
+            "title": size,
+            "legend": {"orient": "bottom", "titlePadding": 0.5, "offset": 5},
+        },
+        "color": {
+            "field": color,
+            "type": "nominal",
+            "title": color,
+            "legend": {
+                "orient": "bottom",
+                "titlePadding": 5,
+                "offset": 5,
+                "columns": 1,
+            },
+        },
+    }
+    st.vega_lite_chart(
+        frame.loc[:, [x, y, size, color]],
+        {
+            "config": deepcopy(theme.VEGA_CONFIG),
+            "mark": "circle",
+            "encoding": encoding,
+        },
+    )
+
+
+def _render_histogram_png(values: pd.Series, title: str, probability: bool) -> bytes:
+    import matplotlib.pyplot as plt
+
+    figure, axis = plt.subplots(figsize=(9, 3.6))
+    try:
+        axis.hist(values, bins=25, color=ACCENT, edgecolor=theme.SURFACE, linewidth=0.6)
+        axis.set_xlabel(title, color=theme.TEXT_SECONDARY)
+        axis.set_ylabel("Customers", color=theme.TEXT_SECONDARY)
+        axis.tick_params(colors=theme.TEXT_SECONDARY, labelsize=10)
+        axis.yaxis.grid(True, color=theme.GRID, linewidth=0.8)
+        axis.set_axisbelow(True)
+        if probability:
+            axis.set_xlim(0, 1)
+        axis.spines[["top", "right"]].set_visible(False)
+        axis.spines[["left", "bottom"]].set_color(theme.BORDER)
+        figure.tight_layout()
+        buffer = io.BytesIO()
+        # Match st.pyplot's defaults so the rendered image is byte-identical.
+        figure.savefig(buffer, bbox_inches="tight", dpi=200, format="png")
+        return buffer.getvalue()
+    finally:
+        plt.close(figure)
+
+
+@st.cache_data(show_spinner=False, max_entries=48)
+def _histogram_png(values: pd.Series, title: str, probability: bool) -> bytes:
+    """Render one histogram once; identical inputs reuse the cached PNG bytes."""
+    return _render_histogram_png(values, title, probability)
 
 
 def histogram(values: pd.Series, title: str, *, probability: bool = False) -> None:
@@ -232,18 +412,7 @@ def histogram(values: pd.Series, title: str, *, probability: bool = False) -> No
     if values.empty:
         st.info("No observations available.")
         return
-    figure, axis = plt.subplots(figsize=(9, 3.6))
-    try:
-        axis.hist(values, bins=25, color=ACCENT, edgecolor="white", linewidth=0.6)
-        axis.set_xlabel(title)
-        axis.set_ylabel("Customers")
-        if probability:
-            axis.set_xlim(0, 1)
-        axis.spines[["top", "right"]].set_visible(False)
-        figure.tight_layout()
-        st.pyplot(figure)
-    finally:
-        plt.close(figure)
+    st.image(_histogram_png(values, title, probability), width="stretch", output_format="PNG")
 
 
 def selection_details(selection: ClusteringSelection, *, key: str) -> None:
@@ -340,3 +509,127 @@ def behavioral_metrics(customer: pd.Series) -> None:
             for feature in NUMERIC_FEATURE_COLUMNS
         ]
     )
+
+
+def brand_header() -> None:
+    """CustomerLens identity for the top of the sidebar; the mark is decorative."""
+    st.markdown(
+        '<div style="display:flex;align-items:center;gap:12px;padding:0 0 8px;">'
+        f"{theme.BRAND_MARK_SVG}"
+        '<div>'
+        f'<div style="font-size:18px;font-weight:600;line-height:24px;'
+        f'color:{theme.TEXT_PRIMARY};">{theme.PRODUCT_NAME}</div>'
+        f'<div style="font-size:12.5px;line-height:16px;'
+        f'color:{theme.TEXT_SECONDARY};">{escape(theme.PRODUCT_DESCRIPTOR)}</div>'
+        "</div></div>"
+        f'<div style="font-size:12.5px;line-height:18px;'
+        f'color:{theme.TEXT_SECONDARY};margin:0 0 8px;">{theme.PRODUCT_TAGLINE}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def page_header(title: str, purpose: str, *, caption: str | None = None) -> None:
+    st.title(title)
+    st.write(purpose)
+    if caption is not None:
+        st.caption(caption)
+
+
+def section_header(title: str, description: str | None = None) -> None:
+    st.subheader(title)
+    if description is not None:
+        st.caption(description)
+
+
+def metric_card(title: str, value: str, *, context: str | None = None) -> None:
+    """KPI card with a wrapped value; never lets Streamlit ellipsize the value."""
+    with st.container(border=True):
+        st.caption(title)
+        st.markdown(f"**{value}**")
+        if context is not None:
+            st.caption(context)
+
+
+def text_metric_card(title: str, value: str, *, context: str | None = None) -> None:
+    """Long categorical value (e.g. score status) rendered as wrapping text."""
+    metric_card(title, value, context=context)
+
+
+def status_indicator(text: str, tone: str = "neutral") -> None:
+    """Inline status pill; the text always carries the meaning, colour is secondary."""
+    foreground, background = theme.STATUS_TONES.get(tone, theme.STATUS_TONES["neutral"])
+    st.markdown(
+        '<span style="display:inline-block;padding:2px 10px;border-radius:999px;'
+        f"background:{background};color:{foreground};font-size:12px;font-weight:500;"
+        f'line-height:20px;">{escape(text)}</span>',
+        unsafe_allow_html=True,
+    )
+
+
+def status_card(
+    title: str,
+    value: str,
+    meaning: str,
+    *,
+    tone: str = "neutral",
+) -> None:
+    with st.container(border=True):
+        status_indicator(title, tone)
+        st.markdown(f"**{value}**")
+        st.caption(meaning)
+
+
+def callout_panel(message: str, tone: str = "info") -> None:
+    renderers = {
+        "info": st.info,
+        "warning": st.warning,
+        "success": st.success,
+        "error": st.error,
+    }
+    renderers.get(tone, st.info)(message)
+
+
+def empty_state(message: str, *, hint: str | None = None) -> None:
+    st.info(message)
+    if hint is not None:
+        st.caption(hint)
+
+
+def error_state(message: str) -> None:
+    st.error(message)
+
+
+@contextmanager
+def chart_container(title: str, *, caption: str | None = None) -> Iterator[None]:
+    st.subheader(title)
+    with st.container(border=True):
+        yield
+    if caption is not None:
+        st.caption(caption)
+
+
+def table_container(
+    title: str,
+    frame: pd.DataFrame,
+    *,
+    caption: str | None = None,
+    height: int = 350,
+    limit: int = 300,
+    labels: Mapping[str, str] | None = None,
+) -> None:
+    st.subheader(title)
+    show_table(frame, height=height, limit=limit, labels=labels)
+    if caption is not None:
+        st.caption(caption)
+
+
+def filter_summary(
+    filters: Mapping[str, str], *, on_reset: Callable[[], None] | None = None
+) -> None:
+    active = " · ".join(
+        f"{label(name)}: {value}" for name, value in filters.items() if str(value).strip()
+    )
+    st.caption(f"Active filters — {active}" if active else "Active filters — none")
+    if on_reset is not None:
+        st.button("Reset filters", on_click=on_reset)
+

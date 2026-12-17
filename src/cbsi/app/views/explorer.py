@@ -8,6 +8,7 @@ import streamlit as st
 from cbsi.app.pipeline import filter_scored_customers
 from cbsi.app.views.shared import (
     behavioral_metrics,
+    customer_id_text,
     historical_caption,
     insight_details,
     metrics,
@@ -102,7 +103,7 @@ def _filters(bundle: AnalysisBundle) -> pd.DataFrame:
 
 def _customer_detail(bundle: AnalysisBundle, customer: pd.Series) -> None:
     is_noise = int(customer["cluster"]) == NOISE_CLUSTER
-    st.subheader(f"Customer {customer['customer_id']}")
+    st.subheader(f"Customer {customer_id_text(customer['customer_id'])}")
     st.write(
         "**Historical segment:** "
         f"{segment_name(customer['segment_label'], customer['cluster'])}"
@@ -119,7 +120,8 @@ def _customer_detail(bundle: AnalysisBundle, customer: pd.Series) -> None:
             ),
             ("Decision category", str(customer["decision_category"])),
             ("Observed test outcome", "Inactive" if customer["actual_churn"] == 1 else "Active"),
-        )
+        ),
+        wrap_title="Decision category",
     )
     st.caption(
         f"Model classification: {'Inactive' if customer['churn_prediction'] == 1 else 'Active'}. "
@@ -174,9 +176,10 @@ def render(bundle: AnalysisBundle) -> None:
         "Customer selection is limited to these 100 rows; narrow the filters or search to "
         "inspect another customer. Actual/predicted churn: 0 = active, 1 = inactive."
     )
-    choices = bounded["customer_id"].astype(str).tolist()
+    display_ids = bounded["customer_id"].map(customer_id_text)
+    choices = display_ids.tolist()
     if st.session_state.get("selected_customer") not in choices:
         st.session_state.pop("selected_customer", None)
     selected = st.selectbox("Inspect customer", choices, key="selected_customer")
-    customer = bounded.loc[bounded["customer_id"].astype(str).eq(selected)].iloc[0]
+    customer = bounded.loc[display_ids.eq(selected)].iloc[0]
     _customer_detail(bundle, customer)

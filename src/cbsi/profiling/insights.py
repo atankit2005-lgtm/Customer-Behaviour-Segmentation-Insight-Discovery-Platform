@@ -26,6 +26,12 @@ _MEASURE_LABELS: Final[dict[str, str]] = {
     "frequency": "purchase frequency",
     "unique_products": "product breadth",
 }
+_SIGNAL_LABELS: Final[dict[str, str]] = {
+    "recency_days": "recency",
+    "unique_products": "product breadth",
+    "avg_order_value": "average order value",
+    "active_days": "active purchase days",
+}
 
 INSIGHT_COLUMNS: Final[tuple[str, ...]] = (
     "cluster",
@@ -206,7 +212,7 @@ def _key_opportunities(indices: dict[str, float]) -> tuple[str, ...]:
     if indices["recency_days"] <= LOW_INDEX_THRESHOLD:
         opportunities.append(
             "Purchasing is more recent than the overall population "
-            f"(recency_days index {indices['recency_days']:.2f})."
+            f"(recency index {indices['recency_days']:.2f})."
         )
     if indices["frequency"] >= HIGH_INDEX_THRESHOLD:
         opportunities.append(
@@ -221,12 +227,12 @@ def _key_opportunities(indices: dict[str, float]) -> tuple[str, ...]:
     if indices["avg_order_value"] >= HIGH_INDEX_THRESHOLD:
         opportunities.append(
             "Average order value is above the overall population "
-            f"(avg_order_value index {indices['avg_order_value']:.2f})."
+            f"(average order value index {indices['avg_order_value']:.2f})."
         )
     if indices["unique_products"] >= HIGH_INDEX_THRESHOLD:
         opportunities.append(
             "Product breadth is above the overall population "
-            f"(unique_products index {indices['unique_products']:.2f})."
+            f"(product breadth index {indices['unique_products']:.2f})."
         )
     if indices["frequency"] <= LOW_INDEX_THRESHOLD:
         opportunities.append(
@@ -236,7 +242,7 @@ def _key_opportunities(indices: dict[str, float]) -> tuple[str, ...]:
     if indices["unique_products"] <= LOW_INDEX_THRESHOLD:
         opportunities.append(
             "Product breadth has measurable room to develop "
-            f"(unique_products index {indices['unique_products']:.2f})."
+            f"(product breadth index {indices['unique_products']:.2f})."
         )
     if indices["monetary"] <= LOW_INDEX_THRESHOLD:
         opportunities.append(
@@ -255,7 +261,7 @@ def _key_risks(indices: dict[str, float]) -> tuple[str, ...]:
     if indices["recency_days"] >= HIGH_INDEX_THRESHOLD:
         risks.append(
             "Purchasing is less recent than the overall population "
-            f"(recency_days index {indices['recency_days']:.2f})."
+            f"(recency index {indices['recency_days']:.2f})."
         )
     if indices["frequency"] <= LOW_INDEX_THRESHOLD:
         risks.append(
@@ -270,17 +276,17 @@ def _key_risks(indices: dict[str, float]) -> tuple[str, ...]:
     if indices["active_days"] <= LOW_INDEX_THRESHOLD:
         risks.append(
             "Active purchase days are below the overall population "
-            f"(active_days index {indices['active_days']:.2f})."
+            f"(active purchase days index {indices['active_days']:.2f})."
         )
     if indices["unique_products"] <= LOW_INDEX_THRESHOLD:
         risks.append(
             "Product breadth is below the overall population "
-            f"(unique_products index {indices['unique_products']:.2f})."
+            f"(product breadth index {indices['unique_products']:.2f})."
         )
     if indices["avg_order_value"] <= LOW_INDEX_THRESHOLD:
         risks.append(
             "Average order value is below the overall population "
-            f"(avg_order_value index {indices['avg_order_value']:.2f})."
+            f"(average order value index {indices['avg_order_value']:.2f})."
         )
     if not risks:
         risks.append("No strong relative risk signal; continue monitoring recency and frequency.")
@@ -373,6 +379,7 @@ def _join_and(items: list[str]) -> str:
 
 
 def _decisive_signals(category: str, indices: dict[str, float]) -> str:
+    features: tuple[str, ...]
     if category == "RETENTION":
         features = ("monetary", "recency_days")
     elif category == "LOYALTY":
@@ -406,7 +413,7 @@ def _signal_phrase(feature: str, index: float) -> str:
         measure = _recency_level(index)
     else:
         measure = _level(index, _MEASURE_LABELS[feature])
-    return f"{feature} index {index:.2f} ({measure})"
+    return f"{_SIGNAL_LABELS.get(feature, feature)} index {index:.2f} ({measure})"
 
 
 def _level(index: float, measure: str) -> str:

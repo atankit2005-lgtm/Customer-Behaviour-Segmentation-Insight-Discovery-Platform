@@ -77,7 +77,7 @@ def test_high_value_less_recent_segment_uses_retention_strategy() -> None:
     assert insight["primary_objective"] == "Protect existing value"
     assert any("Purchasing is less recent" in risk for risk in insight["key_risks"])
     assert "monetary index 1.70" in insight["rationale"].lower()
-    assert "recency_days index 1.50" in insight["rationale"].lower()
+    assert "recency index 1.50" in insight["rationale"].lower()
     assert "less recent purchasing" in insight["rationale"].lower()
 
 
@@ -232,7 +232,7 @@ def test_low_product_breadth_uses_cross_sell_strategy() -> None:
         for opportunity in insight["key_opportunities"]
     )
     assert any(
-        "unique_products index 0.70" in opportunity
+        "product breadth index 0.70" in opportunity
         for opportunity in insight["key_opportunities"]
     )
     assert insight["recommended_kpis"] == (
@@ -363,7 +363,7 @@ def test_invalid_cluster_and_customer_count_are_rejected() -> None:
             (
                 "monetary index 1.70",
                 "above-average monetary value",
-                "recency_days index 1.50",
+                "recency index 1.50",
                 "less recent purchasing",
             ),
         ),
@@ -383,7 +383,7 @@ def test_invalid_cluster_and_customer_count_are_rejected() -> None:
             (
                 "frequency index 0.60",
                 "below-average purchase frequency",
-                "recency_days index 1.50",
+                "recency index 1.50",
                 "less recent purchasing",
             ),
         ),
@@ -400,7 +400,7 @@ def test_invalid_cluster_and_customer_count_are_rejected() -> None:
         (
             {"unique_products": 0.7},
             "CROSS_SELL",
-            ("unique_products index 0.70", "below-average product breadth"),
+            ("product breadth index 0.70", "below-average product breadth"),
         ),
         (
             {},

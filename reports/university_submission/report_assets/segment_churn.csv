@@ -1,0 +1,3 @@
+cluster,segment_label,customer_count,average_churn_probability,churn_rate,above_threshold_customer_count,above_threshold_share
+0,"Higher-Value, Frequent Customers",2444,0.47280988764424564,0.36661211129296234,1565,0.6403436988543372
+1,"Lower-Value, Infrequent Customers",2837,0.8662726192879667,0.737751145576313,2837,1.0

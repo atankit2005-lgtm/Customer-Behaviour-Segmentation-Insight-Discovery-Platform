@@ -239,7 +239,7 @@ _DEFINITIONS: Final[tuple[KpiDefinition, ...]] = (
             "Historical 90-day inactivity prevalence",
             "Share of the historical test cohort with no qualifying purchase in the label window",
             "Test customers with no eligible purchase in "
-            "(observation_end, observation_end + 90 days]",
+            "(observation cutoff, observation cutoff + 90 days]",
             "Historical test cohort customers",
             "Historical test snapshot; 90-day forward label window",
             "proportion (0-1)",
