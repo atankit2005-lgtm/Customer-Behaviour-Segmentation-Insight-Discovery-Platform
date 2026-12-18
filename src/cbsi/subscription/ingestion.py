@@ -32,6 +32,7 @@ ALLOWED = frozenset(
         "cancellation_requested_date",
         "next_renewal_date",
         "termination_reason",
+        "termination_invoice_id",
     }
 )
 ENTITY_FIELDS = {
@@ -51,6 +52,7 @@ ENTITY_FIELDS = {
                 "currency",
                 "event_type",
                 "payment_status",
+                "invoice_id",
             }
         ),
         (

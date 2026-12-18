@@ -153,6 +153,7 @@ def test_kpis_do_not_mix_currency_and_leave_unsupported_metrics_unavailable() ->
 
 def test_churn_labels_use_effective_end_not_failed_payment_or_cancellation_request() -> None:
     data = sample()
+    data.loc[data.subscription_id.eq("s3"), "current_status"] = "active"
     data["cancellation_requested_date"] = ["2025-01-15", None, None]
     labels = build_churn_labels(data, observation_cutoff="2025-01-01", prediction_days=90)
     by_id = labels.set_index("subscription_id")
@@ -181,6 +182,100 @@ def test_recovery_within_grace_period_clears_churn_label() -> None:
     row = labels.set_index("subscription_id").loc["s1"]
     assert row.label == 0
     assert row.churn_type == "recovered"
+
+
+def test_effective_termination_uses_earliest_date_and_ignores_request_date() -> None:
+    data = sample().iloc[[0]].copy()
+    data["cancellation_date"] = "2025-03-01"
+    data["subscription_end_date"] = "2025-02-01"
+    data["cancellation_requested_date"] = "2025-01-15"
+    result = build_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    ).iloc[0]
+    assert result.effective_termination_date == pd.Timestamp("2025-02-01")
+    assert result.label == 1
+    assert result.churn_type == "unknown"
+
+
+def test_missing_termination_dates_do_not_create_churn_label() -> None:
+    data = sample().iloc[[0]].copy()
+    data["cancellation_date"] = None
+    data["subscription_end_date"] = None
+    data["cancellation_requested_date"] = "2025-02-01"
+    result = build_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    ).iloc[0]
+    assert pd.isna(result.effective_termination_date)
+    assert result.label == 0
+    assert result.churn_type == "none"
+
+
+@pytest.mark.parametrize("status", ["cancelled", "expired"])
+def test_future_observed_terminal_status_cannot_affect_historical_label(status: str) -> None:
+    data = sample().iloc[[0]].copy()
+    data["current_status"] = status
+    data["status_observed_at"] = "2025-02-01"
+    result = build_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert result.empty
+
+
+@pytest.mark.parametrize("status", ["cancelled", "expired"])
+def test_customer_churn_censors_future_observed_terminal_state(status: str) -> None:
+    data = sample().iloc[[0]].copy()
+    data["current_status"] = status
+    data["status_observed_at"] = "2025-02-01"
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert labels.empty
+
+
+@pytest.mark.parametrize("status", ["trial", "paused", "cancelled", "expired"])
+def test_non_paid_or_terminal_states_are_not_paid_churn_eligible(status: str) -> None:
+    data = sample().iloc[[0]].copy()
+    data["current_status"] = status
+    result = build_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert result.empty
+
+
+@pytest.mark.parametrize("status", ["trial", "paused"])
+def test_trial_and_paused_customers_are_outside_paid_churn_cohort(status: str) -> None:
+    data = sample().iloc[[0]].copy()
+    data["current_status"] = status
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert labels.empty
+
+
+def test_reactivated_subscription_is_excluded_from_churn_positive() -> None:
+    data = sample().iloc[[0]].copy()
+    data["subscription_end_date"] = "2025-02-01"
+    events = pd.DataFrame(
+        [{"subscription_id": "s1", "event_type": "reactivated", "event_date": "2025-02-05"}]
+    )
+    result = build_churn_labels(
+        data,
+        observation_cutoff="2025-01-01",
+        prediction_days=90,
+        lifecycle_events=events,
+    ).iloc[0]
+    assert result.label == 0
+    assert result.churn_type == "reactivated"
+
+
+def test_termination_attribution_is_unknown_without_evidence() -> None:
+    data = sample().iloc[[0]].copy()
+    data["subscription_end_date"] = "2025-02-01"
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert labels.iloc[0].label == 1
+    assert labels.iloc[0].churn_type == "unknown_termination"
 
 
 def test_segments_are_explainable_and_rule_based() -> None:
@@ -456,6 +551,7 @@ def test_customer_churn_clears_payment_failure_recovered_during_grace() -> None:
                 "status_observed_at": "2025-01-01",
                 "subscription_end_date": "2025-02-01",
                 "termination_reason": "payment_failure",
+                "termination_invoice_id": "invoice-1",
                 "observation_end": "2025-04-15",
             }
         ]
@@ -464,9 +560,16 @@ def test_customer_churn_clears_payment_failure_recovered_during_grace() -> None:
         [
             {
                 "subscription_id": "s1",
-                "event_date": "2025-02-05",
+                "invoice_id": "invoice-1",
+                "event_date": "2025-01-30",
+                "payment_status": "failed",
+            },
+            {
+                "subscription_id": "s1",
+                "invoice_id": "invoice-1",
+                "event_date": "2025-02-08",
                 "payment_status": "succeeded",
-            }
+            },
         ]
     )
     result = build_customer_churn_labels(
@@ -487,6 +590,7 @@ def test_subscription_features_capture_event_history_and_payment_recovery() -> N
             {
                 "billing_event_id": "b1",
                 "subscription_id": "s1",
+                "invoice_id": "invoice-1",
                 "event_date": "2024-02-01",
                 "payment_status": "failed",
                 "amount": 20,
@@ -495,6 +599,7 @@ def test_subscription_features_capture_event_history_and_payment_recovery() -> N
             {
                 "billing_event_id": "b2",
                 "subscription_id": "s1",
+                "invoice_id": "invoice-1",
                 "event_date": "2024-02-04",
                 "payment_status": "succeeded",
                 "amount": 20,
@@ -575,15 +680,515 @@ def test_trial_conversion_and_renewal_rate_require_mature_cohorts() -> None:
 def test_payment_recovery_kpi_excludes_unmatured_failures() -> None:
     bills = pd.DataFrame(
         [
-            {"subscription_id": "s1", "event_date": "2025-01-01", "payment_status": "failed"},
-            {"subscription_id": "s1", "event_date": "2025-01-05", "payment_status": "succeeded"},
-            {"subscription_id": "s2", "event_date": "2025-02-25", "payment_status": "failed"},
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-01",
+                "payment_status": "failed",
+            },
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-05",
+                "payment_status": "succeeded",
+            },
+            {
+                "subscription_id": "s2",
+                "invoice_id": "inv-2",
+                "event_date": "2025-02-25",
+                "payment_status": "failed",
+            },
         ]
     )
     recovery = calculate_payment_recovery(bills, as_of="2025-03-01", recovery_window_days=30)
     assert recovery["failed_events"] == 1
     assert recovery["recovered_events"] == 1
     assert recovery["rate"] == 1
+
+
+def test_payment_recovery_ignores_success_before_failed_attempt() -> None:
+    bills = pd.DataFrame(
+        [
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-02",
+                "payment_status": "succeeded",
+            },
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-05",
+                "payment_status": "failed",
+            },
+        ]
+    )
+    result = calculate_payment_recovery(
+        bills, as_of="2025-02-10", recovery_window_days=30
+    )
+    assert result["rate"] == 0
+    assert result["recovered_events"] == 0
+
+
+def test_payment_recovery_respects_window_and_requires_invoice_linkage() -> None:
+    bills = pd.DataFrame(
+        [
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-01",
+                "payment_status": "failed",
+            },
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-02-05",
+                "payment_status": "succeeded",
+            },
+        ]
+    )
+    outside = calculate_payment_recovery(
+        bills, as_of="2025-03-05", recovery_window_days=30
+    )
+    assert outside["rate"] == 0
+    unlinked = calculate_payment_recovery(
+        bills.drop(columns="invoice_id"), as_of="2025-03-05", recovery_window_days=30
+    )
+    assert unlinked["rate"] is None
+    assert "unavailable" in unlinked["status"]
+
+
+def test_payment_recovery_within_window_requires_same_invoice() -> None:
+    bills = pd.DataFrame(
+        [
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-1",
+                "event_date": "2025-01-01",
+                "payment_status": "failed",
+            },
+            {
+                "subscription_id": "s1",
+                "invoice_id": "inv-2",
+                "event_date": "2025-01-05",
+                "payment_status": "succeeded",
+            },
+        ]
+    )
+    result = calculate_payment_recovery(
+        bills, as_of="2025-02-10", recovery_window_days=30
+    )
+    assert result["rate"] == 0
+
+
+def _churn_with_attempts(
+    attempts: list[tuple[str, str, str, str]], *, recovery_window_days: int = 30
+) -> pd.Series:
+    subscriptions = pd.DataFrame(
+        [{
+            "customer_id": "c1", "subscription_id": "s1",
+            "subscription_start_date": "2024-01-01", "current_status": "active",
+            "status_observed_at": "2025-01-01", "subscription_end_date": "2025-02-01",
+            "termination_reason": "payment_failure", "termination_invoice_id": "inv-1",
+            "observation_end": "2025-05-01",
+        }]
+    )
+    billing = pd.DataFrame([
+        {"subscription_id": sub, "invoice_id": invoice, "event_date": event_date,
+         "payment_status": status}
+        for sub, invoice, event_date, status in (
+            ("s1", "inv-1", "2025-01-30", "failed"), *attempts
+        )
+    ])
+    return build_customer_churn_labels(
+        subscriptions, observation_cutoff="2025-01-01", prediction_days=90,
+        grace_days=10, recovery_window_days=recovery_window_days, billing_events=billing,
+    ).iloc[0]
+
+
+def test_invoice_recovery_latest_attempt_failed_success_failed() -> None:
+    result = _churn_with_attempts([
+        ("s1", "inv-1", "2025-02-02", "succeeded"),
+        ("s1", "inv-1", "2025-02-03", "failed"),
+    ])
+    assert result.label == 1
+
+
+def test_invoice_recovery_latest_attempt_failed_success_failed_success() -> None:
+    result = _churn_with_attempts([
+        ("s1", "inv-1", "2025-02-02", "succeeded"),
+        ("s1", "inv-1", "2025-02-03", "failed"),
+        ("s1", "inv-1", "2025-02-04", "succeeded"),
+    ])
+    assert result.label == 0
+
+
+def test_invoice_recovery_requires_success_within_recovery_window() -> None:
+    result = _churn_with_attempts(
+        [("s1", "inv-1", "2025-02-05", "succeeded")], recovery_window_days=2
+    )
+    assert result.label == 1
+
+
+def test_invoice_recovery_isolated_by_invoice_and_attempts() -> None:
+    cross_invoice = _churn_with_attempts([
+        ("s1", "inv-2", "2025-02-02", "succeeded"),
+    ])
+    repeated_same_invoice = _churn_with_attempts([
+        ("s1", "inv-1", "2025-01-31", "failed"),
+        ("s1", "inv-1", "2025-02-02", "succeeded"),
+    ])
+    assert cross_invoice.label == 1
+    assert repeated_same_invoice.label == 0
+
+
+def test_recovery_does_not_infer_missing_invoice_linkage() -> None:
+    result = _churn_with_attempts([("s1", "", "2025-02-02", "succeeded")])
+    assert result.label == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected", "unknown"),
+    [
+        ("2025-01-05 10:00:00", "2025-01-05 15:00:00", 1.0, 0),
+        ("2025-01-05 15:00:00", "2025-01-05 10:00:00", 0.0, 0),
+        ("2025-01-05", "2025-01-05", None, 1),
+    ],
+)
+def test_payment_recovery_preserves_time_and_unknown_date_only_order(
+    first: str, second: str, expected: float | None, unknown: int
+) -> None:
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": first,
+         "payment_status": "failed"},
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": second,
+         "payment_status": "succeeded"},
+    ])
+    result = calculate_payment_recovery(
+        billing, as_of="2025-02-10", recovery_window_days=30
+    )
+    assert result["rate"] == expected
+    assert result["unknown_failed_events"] == unknown
+
+
+def test_subscription_positional_constructor_preserves_source_and_import_ids() -> None:
+    subscription = Subscription(
+        "s1", "c1", "p1", date(2024, 1, 1), "active", "monthly", "USD",
+        None, None, None, None, "source-old", "import-old",
+    )
+    assert subscription.source_id == "source-old"
+    assert subscription.import_id == "import-old"
+    assert subscription.termination_invoice_id is None
+
+
+def test_subscription_recovery_is_unavailable_with_mixed_linked_failures() -> None:
+    subscriptions = sample().iloc[[0]].copy()
+    billing = pd.DataFrame([
+        {"billing_event_id": "b1", "subscription_id": "s1", "invoice_id": "inv1",
+         "event_date": "2024-01-01", "payment_status": "failed"},
+        {"billing_event_id": "b2", "subscription_id": "s1", "invoice_id": "inv1",
+         "event_date": "2024-01-02", "payment_status": "succeeded"},
+        {"billing_event_id": "b3", "subscription_id": "s1", "invoice_id": None,
+         "event_date": "2024-01-03", "payment_status": "failed"},
+    ])
+    feature = build_subscription_features(
+        subscriptions, as_of="2025-01-01", billing_events=billing
+    ).iloc[0]
+    assert pd.isna(feature.payment_recovery_rate)
+    assert feature.unknown_matured_failed_attempt_count == 1
+    assert feature.payment_recovery_partial_coverage
+
+
+def test_payment_recovery_compares_timezone_aware_instants_in_utc() -> None:
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": "2025-01-05T10:00:00-05:00",
+         "payment_status": "failed"},
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": "2025-01-05T14:00:00Z",
+         "payment_status": "succeeded"},
+    ])
+    result = calculate_payment_recovery(
+        billing, as_of="2025-02-10", recovery_window_days=30
+    )
+    assert result["rate"] == 0
+
+
+@pytest.mark.parametrize(
+    ("terminal", "payment", "expected"),
+    [
+        ("2025-02-01 12:00:00", "2025-02-01 10:00:00", "involuntary"),
+        ("2025-02-01 12:00:00", "2025-02-01 15:00:00", "unknown_termination"),
+        ("2025-02-01 12:00:00", "2025-02-01 12:00:00", "unknown_termination"),
+        ("2025-02-01", "2025-02-01 10:00:00", "unknown_termination"),
+    ],
+)
+def test_same_day_terminal_and_billing_order_is_not_invented(
+    terminal: str, payment: str, expected: str
+) -> None:
+    subscriptions = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "s1", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": terminal, "termination_invoice_id": "inv",
+         "observation_end": "2025-05-01"},
+    ])
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": payment,
+         "payment_status": "failed"},
+    ])
+    result = build_customer_churn_labels(
+        subscriptions, observation_cutoff="2025-01-01", prediction_days=90,
+        billing_events=billing,
+    ).iloc[0]
+    assert result.churn_type == expected
+
+
+@pytest.mark.parametrize(
+    ("new_status", "terminal", "expected"),
+    [
+        ("active", None, 0),
+        ("trial", None, 1),
+        ("paused", None, 1),
+        ("cancelled", "2025-02-10", 1),
+        ("expired", "2025-02-10", 1),
+    ],
+)
+def test_customer_churn_new_subscription_requires_paid_endpoint_state(
+    new_status: str, terminal: str | None, expected: int
+) -> None:
+    data = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "old", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": "2025-02-01", "observation_end": "2025-05-01"},
+        {"customer_id": "c1", "subscription_id": "new", "subscription_start_date": "2025-02-05",
+         "current_status": new_status, "status_observed_at": "2025-03-01",
+         "subscription_end_date": terminal, "observation_end": "2025-05-01"},
+    ])
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert len(labels) == 1
+    assert labels.iloc[0].label == expected
+
+
+def test_customer_churn_censors_unresolved_new_relationship() -> None:
+    data = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "old", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": "2025-02-01", "observation_end": "2025-05-01"},
+        {"customer_id": "c1", "subscription_id": "new", "subscription_start_date": "2025-02-05",
+         "current_status": "active", "status_observed_at": "2025-05-01",
+         "subscription_end_date": None, "observation_end": "2025-05-01"},
+    ])
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert labels.empty
+
+
+def test_customer_churn_censors_future_terminal_concurrent_subscription() -> None:
+    data = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "ending", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": "2025-02-01", "observation_end": "2025-05-01"},
+        {"customer_id": "c1", "subscription_id": "unknown", "subscription_start_date": "2024-02-01",
+         "current_status": "expired", "status_observed_at": "2025-04-01",
+         "subscription_end_date": None, "observation_end": "2025-05-01"},
+    ])
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01", prediction_days=90
+    )
+    assert labels.empty
+
+
+def test_customer_churn_does_not_use_status_observed_after_timestamp_cutoff() -> None:
+    data = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "s1", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01T15:00:00Z",
+         "subscription_end_date": None, "observation_end": "2025-05-01"},
+    ])
+    labels = build_customer_churn_labels(
+        data, observation_cutoff="2025-01-01T12:00:00Z", prediction_days=90
+    )
+    assert labels.empty
+
+
+def test_linked_billing_attribution_uses_timestamped_lifecycle_termination() -> None:
+    subscriptions = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "s1", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": None, "termination_invoice_id": "inv",
+         "observation_end": "2025-05-01"},
+    ])
+    lifecycle = pd.DataFrame([
+        {"subscription_id": "s1", "event_type": "expired", "event_date": "2025-02-01T12:00:00Z"},
+    ])
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "inv", "event_date": "2025-02-01T10:00:00Z",
+         "payment_status": "failed"},
+    ])
+    result = build_customer_churn_labels(
+        subscriptions, observation_cutoff="2025-01-01", prediction_days=90,
+        billing_events=billing, lifecycle_events=lifecycle,
+    ).iloc[0]
+    assert result.churn_type == "involuntary"
+
+
+def _customer_churn_for_cancellation(
+    cancellation_date: str | None,
+    *,
+    cutoff: str = "2025-01-01T12:00:00Z",
+    billing: pd.DataFrame | None = None,
+    concurrent_end: bool = False,
+) -> pd.DataFrame:
+    rows = [{
+        "customer_id": "c1", "subscription_id": "s1",
+        "subscription_start_date": "2024-01-01", "current_status": "active",
+        "status_observed_at": "2025-01-01T09:00:00Z",
+        "cancellation_date": cancellation_date,
+        "termination_invoice_id": "inv-1", "observation_end": "2025-05-01",
+    }]
+    if concurrent_end:
+        rows.append({
+            "customer_id": "c1", "subscription_id": "s2",
+            "subscription_start_date": "2024-02-01", "current_status": "active",
+            "status_observed_at": "2025-01-01T09:00:00Z",
+            "subscription_end_date": "2025-02-01", "observation_end": "2025-05-01",
+        })
+    return build_customer_churn_labels(
+        pd.DataFrame(rows), observation_cutoff=cutoff, prediction_days=90,
+        billing_events=billing,
+    )
+
+
+@pytest.mark.parametrize(
+    ("cancellation", "expected_rows", "expected_at_risk"),
+    [
+        ("2025-01-01T15:00:00Z", 1, 1),
+        ("2025-01-01T10:00:00Z", 0, None),
+    ],
+)
+def test_customer_churn_preserves_cancellation_time_at_explicit_cutoff(
+    cancellation: str, expected_rows: int, expected_at_risk: int | None
+) -> None:
+    labels = _customer_churn_for_cancellation(cancellation)
+    assert len(labels) == expected_rows
+    if expected_at_risk is not None:
+        assert labels.iloc[0].at_risk_subscriptions == expected_at_risk
+        assert labels.iloc[0].label == 1
+
+
+def test_customer_churn_censors_date_only_cancellation_on_timestamp_cutoff_day() -> None:
+    labels = _customer_churn_for_cancellation(
+        "2025-01-01", concurrent_end=True
+    )
+    assert labels.empty
+
+
+def test_date_only_cancellation_and_same_day_payment_do_not_infer_recovery() -> None:
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "inv-1", "event_date": "2025-01-30",
+         "payment_status": "failed"},
+        {"subscription_id": "s1", "invoice_id": "inv-1", "event_date": "2025-02-01",
+         "payment_status": "succeeded"},
+    ])
+    labels = _customer_churn_for_cancellation(
+        "2025-02-01", cutoff="2025-01-01", billing=billing
+    )
+    assert labels.iloc[0].label == 1
+    assert labels.iloc[0].churn_type == "voluntary"
+
+
+def _customer_event_count(as_of: str, event_date: str) -> int:
+    features = build_customer_features(
+        sample().iloc[[0]],
+        as_of=as_of,
+        events=pd.DataFrame([
+            {"event_id": "e1", "subscription_id": "s1", "event_date": event_date,
+             "event_type": "renewed"},
+        ]),
+    )
+    return int(features.get("renewed_event_count", pd.Series([0])).iloc[0])
+
+
+@pytest.mark.parametrize(
+    ("event_date", "expected"),
+    [
+        ("2025-01-01T15:00:00Z", 0),
+        ("2025-01-01T10:00:00Z", 1),
+        ("2025-01-01", 0),
+    ],
+)
+def test_customer_lifecycle_feature_obeys_timestamp_cutoff(
+    event_date: str, expected: int
+) -> None:
+    assert _customer_event_count("2025-01-01T12:00:00Z", event_date) == expected
+
+
+def test_customer_lifecycle_feature_normalizes_timezone_offsets_to_same_instant() -> None:
+    features = build_customer_features(
+        sample().iloc[[0]],
+        as_of="2025-01-01T11:00:00Z",
+        events=pd.DataFrame([
+            {"event_id": "e1", "subscription_id": "s1", "event_date": "2025-01-01T10:00:00Z",
+             "event_type": "renewed"},
+            {"event_id": "e2", "subscription_id": "s1", "event_date": "2025-01-01T12:00:00+02:00",
+             "event_type": "renewed"},
+            {"event_id": "e3", "subscription_id": "s1", "event_date": "2025-01-01T16:00:00+04:00",
+             "event_type": "renewed"},
+        ]),
+    )
+    assert features.loc[0, "renewed_event_count"] == 2
+
+
+def test_customer_lifecycle_date_only_cutoff_includes_its_calendar_day() -> None:
+    assert _customer_event_count("2025-01-01", "2025-01-01") == 1
+
+
+@pytest.mark.parametrize(
+    ("as_of", "renewal", "expected"),
+    [
+        ("2025-01-01", "2025-01-02", 1),
+        ("2025-01-01", "2025-01-01", 0),
+        ("2025-01-01", "2024-12-31", None),
+        ("2025-01-01T12:00:00Z", "2025-01-01T15:00:00Z", 0),
+        ("2025-01-01T12:00:00Z", "2025-01-01T10:00:00Z", None),
+        ("2025-01-01T12:00:00Z", "2025-01-01", None),
+    ],
+)
+def test_days_until_next_renewal_respects_calendar_and_timestamp_cutoffs(
+    as_of: str, renewal: str, expected: int | None
+) -> None:
+    subscriptions = sample().iloc[[0]].copy()
+    subscriptions["next_renewal_date"] = renewal
+    feature = build_subscription_features(subscriptions, as_of=as_of).iloc[0]
+    value = feature.days_until_next_renewal
+    if expected is None:
+        assert pd.isna(value)
+    else:
+        assert value == expected
+
+
+def test_invoice_recovery_does_not_cross_subscription_for_shared_invoice_id() -> None:
+    subscriptions = pd.DataFrame([
+        {"customer_id": "c1", "subscription_id": "s1", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": "2025-02-01", "termination_invoice_id": "shared-invoice",
+         "observation_end": "2025-05-01"},
+        {"customer_id": "c2", "subscription_id": "s2", "subscription_start_date": "2024-01-01",
+         "current_status": "active", "status_observed_at": "2025-01-01",
+         "subscription_end_date": None, "observation_end": "2025-05-01"},
+    ])
+    billing = pd.DataFrame([
+        {"subscription_id": "s1", "invoice_id": "shared-invoice", "event_date": "2025-01-30",
+         "payment_status": "failed"},
+        {"subscription_id": "s2", "invoice_id": "shared-invoice", "event_date": "2025-02-02",
+         "payment_status": "succeeded"},
+    ])
+    labels = build_customer_churn_labels(
+        subscriptions, observation_cutoff="2025-01-01", prediction_days=90,
+        grace_days=10, billing_events=billing,
+    ).set_index("customer_id")
+    assert labels.loc["c1", "label"] == 1
+    assert labels.loc["c1", "churn_type"] == "involuntary"
 
 
 def test_cohort_retention_omits_incomplete_periods() -> None:

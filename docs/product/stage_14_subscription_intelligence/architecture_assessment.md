@@ -1,5 +1,11 @@
 # Stage 14.0 — Architecture assessment
 
+> This is the original 14.0 assessment snapshot. Its statements that subscription ingestion is
+> single-table and model evaluation is absent were superseded by the Stage 14 continuation. See
+> `stage_14_completion_report.md` and ADR-14-006 for current implementation status and churn rules.
+> The Stage 14.12 correction cycle preserves event precision, uses linked latest-attempt recovery,
+> and treats active status as a paid-risk proxy rather than proof of billability.
+
 ## Verified current architecture
 
 - `cbsi.config.profile.IndustryProfile` is the commerce profile contract. It requires commerce return policy, duplicate policy, transaction row accounting, transaction feature fields, commerce clustering, an inactivity `TargetDefinition`, and KPI/insight references.

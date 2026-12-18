@@ -84,12 +84,15 @@ class Subscription:
     subscription_end_date: date | None = None
     source_id: str | None = None
     import_id: str | None = None
+    termination_invoice_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("subscription_id", "customer_id"):
             _identifier(name, getattr(self, name))
         if self.plan_id is not None:
             _identifier("plan_id", self.plan_id)
+        if self.termination_invoice_id is not None:
+            _identifier("termination_invoice_id", self.termination_invoice_id)
         if self.current_status not in STATUSES:
             raise ValueError("unsupported subscription status")
         if self.billing_frequency not in BILLING_FREQUENCIES:
@@ -117,10 +120,13 @@ class BillingEvent:
     event_type: str
     payment_status: str
     source_id: str | None = None
+    invoice_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("billing_event_id", "subscription_id"):
             _identifier(name, getattr(self, name))
+        if self.invoice_id is not None:
+            _identifier("invoice_id", self.invoice_id)
         if not self.amount.is_finite():
             raise ValueError("billing amount must be finite")
         _currency(self.currency)
