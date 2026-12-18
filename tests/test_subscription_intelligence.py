@@ -394,6 +394,13 @@ def test_streamlit_subscription_upload_to_analysis() -> None:
     app.run(timeout=30)
     assert not app.exception
     assert set(app.session_state["subscription_tables"]) == {"subscriptions", "customers"}
+    assert set(app.session_state["subscription_analysis_tables"]) == {
+        "subscriptions",
+        "customers",
+    }
+    assert app.session_state["subscription_records"]["subscription_id"].tolist() == [
+        "sub-1"
+    ]
     assert set(app.session_state["subscription_table_manifests"]) == {
         "subscriptions",
         "customers",
@@ -473,6 +480,12 @@ def test_multi_table_import_keeps_duplicate_and_orphan_rows_with_provenance() ->
     assert set(bundle.tables) == set(sources)
     assert len(bundle.tables["subscriptions"]) == 2
     assert len(bundle.tables["billing_events"]) == 1
+    assert len(bundle.analysis_tables["subscriptions"]) == 1
+    assert bundle.analysis_tables["subscriptions"]["subscription_id"].tolist() == ["s1"]
+    assert len(bundle.analysis_tables["billing_events"]) == 1
+    assert bundle.analysis_tables["billing_events"]["billing_event_id"].tolist() == ["b1"]
+    assert len(bundle.analysis_tables["lifecycle_events"]) == 1
+    assert bundle.analysis_tables["lifecycle_events"]["event_id"].tolist() == ["e1"]
     assert len(bundle.imports["billing_events"].rejected_records) == 1
     assert bundle.imports["billing_events"].content_hash
     reasons: set[str] = set()
@@ -1276,3 +1289,268 @@ def test_model_evaluation_reports_insufficient_temporal_data_without_training() 
     assert result.status == "unavailable"
     assert result.model is None
     assert "distinct observation dates" in result.reason
+
+
+def test_relationship_quarantine_cascades_and_preserves_evidence() -> None:
+    sources = {
+        "customers": (
+            b"customer_id\nc1\n",
+            "customers.csv",
+            {"customer_id": "customer_id"},
+        ),
+        "plans": (
+            b"plan_id,plan_name,price,billing_frequency,currency\np1,Monthly,10,monthly,USD\n",
+            "plans.csv",
+            {
+                field: field
+                for field in ("plan_id", "plan_name", "price", "billing_frequency", "currency")
+            },
+        ),
+        "subscriptions": (
+            b"subscription_id,customer_id,plan_id,subscription_start_date,current_status,currency\n"
+            b"s1,c1,p1,2024-01-01,active,USD\n"
+            b"s2,missing,p1,2024-01-02,active,USD\n",
+            "subscriptions.csv",
+            {
+                field: field
+                for field in (
+                    "subscription_id",
+                    "customer_id",
+                    "plan_id",
+                    "subscription_start_date",
+                    "current_status",
+                    "currency",
+                )
+            },
+        ),
+        "billing_events": (
+            b"billing_event_id,subscription_id,event_date,amount,currency,event_type,payment_status\n"
+            b"b1,s1,2024-02-01,10,USD,renewal,succeeded\n"
+            b"b2,s2,2024-02-02,10,USD,renewal,failed\n"
+            b"b3,missing,2024-02-03,10,USD,renewal,failed\n"
+            b"b4,s1,2024-02-04,10,EUR,renewal,failed\n",
+            "billing.csv",
+            {
+                field: field
+                for field in (
+                    "billing_event_id",
+                    "subscription_id",
+                    "event_date",
+                    "amount",
+                    "currency",
+                    "event_type",
+                    "payment_status",
+                )
+            },
+        ),
+        "lifecycle_events": (
+            b"event_id,subscription_id,event_date,event_type\n"
+            b"e1,s1,2024-02-01,resumed\n"
+            b"e2,s2,2024-02-02,cancelled\n"
+            b"e3,missing,2024-02-03,created\n",
+            "lifecycle.csv",
+            {
+                field: field
+                for field in ("event_id", "subscription_id", "event_date", "event_type")
+            },
+        ),
+        "revenue_snapshots": (
+            b"snapshot_id,customer_id,snapshot_date,mrr,currency\n"
+            b"r1,c1,2024-02-01,10,USD\n"
+            b"r2,missing,2024-02-01,20,USD\n",
+            "revenue.csv",
+            {
+                field: field
+                for field in ("snapshot_id", "customer_id", "snapshot_date", "mrr", "currency")
+            },
+        ),
+    }
+
+    bundle = import_subscription_tables(sources)
+
+    # Evidence tables retain all accepted source records, including relationship-invalid rows.
+    assert len(bundle.tables["subscriptions"]) == 2
+    assert len(bundle.tables["billing_events"]) == 4
+    assert len(bundle.tables["lifecycle_events"]) == 3
+    assert len(bundle.tables["revenue_snapshots"]) == 2
+
+    # Analytics tables exclude orphan subscriptions and their dependent events.
+    assert bundle.analysis_tables["subscriptions"]["subscription_id"].tolist() == ["s1"]
+    assert bundle.analysis_tables["billing_events"]["billing_event_id"].tolist() == ["b1"]
+    assert bundle.analysis_tables["lifecycle_events"]["event_id"].tolist() == ["e1"]
+    assert bundle.analysis_tables["revenue_snapshots"]["snapshot_id"].tolist() == ["r1"]
+
+    reasons = [str(finding.get("reason")) for finding in bundle.findings]
+    assert "orphan_customer_reference" in reasons
+    assert "orphan_subscription_reference" in reasons
+    assert "billing_currency_mismatch" in reasons
+    assert "parent_subscription_quarantined" in reasons
+
+    expected_relationships = {
+        ("subscriptions", 3, "customer_id", "missing", "orphan_customer_reference"),
+        ("billing_events", 4, "subscription_id", "missing", "orphan_subscription_reference"),
+        ("billing_events", 5, "currency", "EUR", "billing_currency_mismatch"),
+        ("billing_events", 3, "subscription_id", "s2", "parent_subscription_quarantined"),
+        ("lifecycle_events", 3, "subscription_id", "s2", "parent_subscription_quarantined"),
+        ("lifecycle_events", 4, "subscription_id", "missing", "orphan_subscription_reference"),
+        ("revenue_snapshots", 3, "customer_id", "missing", "orphan_customer_reference"),
+    }
+
+    actual_relationships = {
+        (
+            finding["table"],
+            finding["source_row"],
+            finding["relationship_field"],
+            finding["referenced_value"],
+            finding["reason"],
+        )
+        for finding in bundle.findings
+        if finding.get("reason") in {
+            "orphan_customer_reference",
+            "orphan_subscription_reference",
+            "billing_currency_mismatch",
+            "parent_subscription_quarantined",
+        }
+    }
+
+    assert actual_relationships == expected_relationships
+    assert all(
+        finding.get("severity") == "error"
+        for finding in bundle.findings
+        if finding.get("reason") in {
+            "orphan_customer_reference",
+            "orphan_subscription_reference",
+            "billing_currency_mismatch",
+            "parent_subscription_quarantined",
+        }
+    )
+
+    # Lifecycle sequence anomalies are warnings and do not quarantine valid-parent events.
+    warning_findings = [
+        finding
+        for finding in bundle.findings
+        if finding.get("table") == "lifecycle_events"
+        and finding.get("severity") == "warning"
+    ]
+    assert any(
+        finding.get("reason") == "resume_without_prior_pause"
+        for finding in warning_findings
+    )
+    assert "e1" in bundle.analysis_tables["lifecycle_events"]["event_id"].tolist()
+
+
+def test_missing_customer_and_plan_tables_do_not_create_orphan_findings() -> None:
+    sources = {
+        "subscriptions": (
+            b"subscription_id,customer_id,plan_id,subscription_start_date,current_status\n"
+            b"s1,c1,p1,2024-01-01,active\n",
+            "subscriptions.csv",
+            {
+                field: field
+                for field in (
+                    "subscription_id",
+                    "customer_id",
+                    "plan_id",
+                    "subscription_start_date",
+                    "current_status",
+                )
+            },
+        ),
+    }
+
+    bundle = import_subscription_tables(sources)
+
+    assert bundle.analysis_tables["subscriptions"]["subscription_id"].tolist() == ["s1"]
+    assert not any(
+        finding.get("reason") in {
+            "orphan_customer_reference",
+            "orphan_plan_reference",
+        }
+        for finding in bundle.findings
+    )
+
+def test_rejected_parent_subscription_excludes_child_events() -> None:
+    sources = {
+        "subscriptions": (
+            b"subscription_id,customer_id,subscription_start_date,current_status\n"
+            b"s-rejected,c1,2024-01-01,suspended\n",
+            "subscriptions.csv",
+            {
+                field: field
+                for field in (
+                    "subscription_id",
+                    "customer_id",
+                    "subscription_start_date",
+                    "current_status",
+                )
+            },
+        ),
+        "billing_events": (
+            b"billing_event_id,subscription_id,event_date,amount,event_type,payment_status\n"
+            b"b1,s-rejected,2024-02-01,10,renewal,succeeded\n",
+            "billing.csv",
+            {
+                field: field
+                for field in (
+                    "billing_event_id",
+                    "subscription_id",
+                    "event_date",
+                    "amount",
+                    "event_type",
+                    "payment_status",
+                )
+            },
+        ),
+        "lifecycle_events": (
+            b"event_id,subscription_id,event_date,event_type\n"
+            b"e1,s-rejected,2024-02-01,created\n",
+            "lifecycle.csv",
+            {
+                field: field
+                for field in ("event_id", "subscription_id", "event_date", "event_type")
+            },
+        ),
+    }
+
+    bundle = import_subscription_tables(sources)
+
+    assert bundle.imports["subscriptions"].rejected_rows == 1
+    assert "invalid_current_status" in bundle.imports["subscriptions"].findings[0]["reasons"]
+    assert bundle.tables["subscriptions"].empty
+    assert bundle.analysis_tables["subscriptions"].empty
+    assert bundle.analysis_tables["billing_events"].empty
+    assert bundle.analysis_tables["lifecycle_events"].empty
+
+    orphan_findings = [
+        finding
+        for finding in bundle.findings
+        if finding.get("reason") == "orphan_subscription_reference"
+    ]
+    assert {
+        (
+            finding["table"],
+            finding["source_row"],
+            finding["relationship_field"],
+            finding["referenced_value"],
+            finding["severity"],
+            finding["reason"],
+        )
+        for finding in orphan_findings
+    } == {
+        (
+            "billing_events",
+            2,
+            "subscription_id",
+            "s-rejected",
+            "error",
+            "orphan_subscription_reference",
+        ),
+        (
+            "lifecycle_events",
+            2,
+            "subscription_id",
+            "s-rejected",
+            "error",
+            "orphan_subscription_reference",
+        ),
+    }

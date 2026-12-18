@@ -106,6 +106,9 @@ def render() -> None:
             sheet_name,
         )
         st.session_state.pop("subscription_import_bundle", None)
+        st.session_state.pop("subscription_tables", None)
+        st.session_state.pop("subscription_analysis_tables", None)
+        st.session_state.pop("subscription_table_manifests", None)
         records = result.records.copy()
         records["status_observed_at"] = pd.Timestamp(date.today())
         st.session_state["subscription_records"] = records
@@ -277,6 +280,9 @@ def render() -> None:
                 else:
                     st.session_state["subscription_import_bundle"] = imported
                     st.session_state["subscription_tables"] = imported.tables
+                    st.session_state["subscription_analysis_tables"] = (
+                        imported.analysis_tables
+                    )
                     manifests = _table_manifests(
                         imported, source_payload, {"subscriptions": base_sheet}
                     )
@@ -284,7 +290,7 @@ def render() -> None:
                     st.session_state["subscription_import_manifest"] = manifests.get(
                         "subscriptions"
                     )
-                    st.session_state["subscription_records"] = imported.tables[
+                    st.session_state["subscription_records"] = imported.analysis_tables[
                         "subscriptions"
                     ].assign(status_observed_at=pd.Timestamp(date.today()))
                     st.success(
@@ -335,7 +341,10 @@ def render() -> None:
             max_value=730,
             value=SUBSCRIPTION_PROFILE.prediction_window_days,
         )
-    tables = st.session_state.get("subscription_tables", {"subscriptions": records})
+    tables = st.session_state.get(
+        "subscription_analysis_tables",
+        st.session_state.get("subscription_tables", {"subscriptions": records}),
+    )
     billing_events = tables.get("billing_events")
     lifecycle_events = tables.get("lifecycle_events")
     features = build_customer_features(

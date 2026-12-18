@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
 from math import isfinite
@@ -114,6 +114,7 @@ class SubscriptionImportBundle:
     tables: dict[str, pd.DataFrame]
     imports: dict[str, SubscriptionImportResult]
     findings: tuple[dict[str, object], ...]
+    analysis_tables: dict[str, pd.DataFrame] = field(default_factory=dict)
 
     @property
     def source_rows(self) -> int:
@@ -164,14 +165,14 @@ def import_subscription_file(
     findings: list[dict[str, object]] = []
     reasons: dict[int, list[str]] = {}
     for idx, row in data.iterrows():
-        for field in required_fields:
-            if pd.isna(row[field]) or not str(row[field]).strip():
-                reasons.setdefault(idx, []).append(f"missing_{field}")
+        for required_field in required_fields:
+            if pd.isna(row[required_field]) or not str(row[required_field]).strip():
+                reasons.setdefault(idx, []).append(f"missing_{required_field}")
     primary_key = PRIMARY_KEYS[entity]
     dup = data[primary_key].duplicated(keep="first")
     for idx in data.index[dup]:
         reasons.setdefault(idx, []).append(f"duplicate_{primary_key}")
-    for field in (
+    for column in (
         "subscription_start_date",
         "trial_start_date",
         "trial_end_date",
@@ -186,24 +187,24 @@ def import_subscription_file(
         "event_date",
         "snapshot_date",
     ):
-        if field in data:
-            parsed = pd.to_datetime(data[field], errors="coerce")
-            bad = data[field].notna() & parsed.isna()
+        if column in data:
+            parsed = pd.to_datetime(data[column], errors="coerce")
+            bad = data[column].notna() & parsed.isna()
             for idx in data.index[bad]:
-                reasons.setdefault(idx, []).append(f"invalid_{field}")
-            data[field] = parsed
-    for field in ("amount", "price", "mrr"):
-        if field in data:
-            parsed = pd.to_numeric(data[field], errors="coerce")
-            for idx in data.index[parsed.isna() & data[field].notna()]:
-                reasons.setdefault(idx, []).append(f"invalid_{field}")
+                reasons.setdefault(idx, []).append(f"invalid_{column}")
+            data[column] = parsed
+    for column in ("amount", "price", "mrr"):
+        if column in data:
+            parsed = pd.to_numeric(data[column], errors="coerce")
+            for idx in data.index[parsed.isna() & data[column].notna()]:
+                reasons.setdefault(idx, []).append(f"invalid_{column}")
             finite = parsed.map(lambda value: isfinite(float(value)))
             for idx in data.index[parsed.notna() & ~finite]:
-                reasons.setdefault(idx, []).append(f"invalid_{field}")
-            if field in {"amount", "price", "mrr"}:
+                reasons.setdefault(idx, []).append(f"invalid_{column}")
+            if column in {"amount", "price", "mrr"}:
                 for idx in data.index[parsed.notna() & parsed.lt(0)]:
-                    reasons.setdefault(idx, []).append(f"negative_{field}")
-            data[field] = parsed
+                    reasons.setdefault(idx, []).append(f"negative_{column}")
+            data[column] = parsed
     if "currency" in data:
         for idx, value in data["currency"].items():
             if pd.isna(value) or not str(value).strip():
@@ -342,6 +343,8 @@ def import_subscription_tables(
                     {
                         "table": "subscriptions",
                         "source_row": int(row.source_row),
+                        "relationship_field": "customer_id",
+                        "referenced_value": str(row.customer_id),
                         "severity": "error",
                         "reason": "orphan_customer_reference",
                     }
@@ -355,6 +358,8 @@ def import_subscription_tables(
                         {
                             "table": "subscriptions",
                             "source_row": int(row.source_row),
+                            "relationship_field": "plan_id",
+                            "referenced_value": str(row.plan_id),
                             "severity": "error",
                             "reason": "orphan_plan_reference",
                         }
@@ -368,6 +373,8 @@ def import_subscription_tables(
                         {
                             "table": entity,
                             "source_row": int(row.source_row),
+                            "relationship_field": "subscription_id",
+                            "referenced_value": str(row.subscription_id),
                             "severity": "error",
                             "reason": "orphan_subscription_reference",
                         }
@@ -380,6 +387,8 @@ def import_subscription_tables(
                     {
                         "table": "revenue_snapshots",
                         "source_row": int(row.source_row),
+                        "relationship_field": "customer_id",
+                        "referenced_value": str(row.customer_id),
                         "severity": "error",
                         "reason": "orphan_customer_reference",
                     }
@@ -443,14 +452,80 @@ def import_subscription_tables(
                     {
                         "table": "billing_events",
                         "source_row": int(row.source_row),
+                        "relationship_field": "currency",
+                        "referenced_value": str(row.currency),
+                        "expected_value": expected,
                         "severity": "error",
                         "reason": "billing_currency_mismatch",
                     }
                 )
+    # Preserve accepted import tables as evidence; filter separate analysis copies.
+    analysis_tables = {entity: frame.copy() for entity, frame in tables.items()}
+
+    relationship_errors = {
+        "orphan_customer_reference",
+        "orphan_plan_reference",
+        "orphan_subscription_reference",
+        "billing_currency_mismatch",
+    }
+    excluded_rows: dict[str, set[int]] = {}
+    for finding in findings:
+        if (
+            finding.get("severity") == "error"
+            and finding.get("reason") in relationship_errors
+        ):
+            excluded_rows.setdefault(str(finding["table"]), set()).add(
+                _source_row(finding["source_row"])
+            )
+
+    for entity, source_rows in excluded_rows.items():
+        if entity in analysis_tables:
+            analysis_tables[entity] = analysis_tables[entity][
+                ~analysis_tables[entity]["source_row"].isin(source_rows)
+            ].copy()
+
+    # Child events cannot enter analysis when their parent subscription is quarantined.
+    eligible_subscription_ids = set(
+        analysis_tables["subscriptions"]["subscription_id"].dropna().astype(str)
+    )
+    imported_subscription_ids = set(
+        tables["subscriptions"]["subscription_id"].dropna().astype(str)
+    )
+
+    for entity in ("billing_events", "lifecycle_events"):
+        if entity not in analysis_tables:
+            continue
+
+        child_rows = analysis_tables[entity]
+        quarantined_parent_rows = child_rows[
+            child_rows["subscription_id"].astype(str).isin(imported_subscription_ids)
+            & ~child_rows["subscription_id"].astype(str).isin(eligible_subscription_ids)
+        ]
+        for row in quarantined_parent_rows.itertuples(index=False):
+            findings.append(
+                {
+                    "table": entity,
+                    "source_row": int(row.source_row),
+                    "relationship_field": "subscription_id",
+                    "referenced_value": str(row.subscription_id),
+                    "severity": "error",
+                    "reason": "parent_subscription_quarantined",
+                }
+            )
+
+        analysis_tables[entity] = child_rows[
+            child_rows["subscription_id"].astype(str).isin(eligible_subscription_ids)
+        ].copy()
+
     for entity, result in imports.items():
         findings.extend({"table": entity, **finding} for finding in result.findings)
     findings.sort(key=lambda finding: (str(finding["table"]), _source_row(finding["source_row"])))
-    return SubscriptionImportBundle(tables=tables, imports=imports, findings=tuple(findings))
+    return SubscriptionImportBundle(
+        tables=tables,
+        imports=imports,
+        findings=tuple(findings),
+        analysis_tables=analysis_tables,
+    )
 
 
 def read_subscription_source(
